@@ -558,6 +558,7 @@ class Step1Frame(SidebarStepFrame):
         self.crop_split_frame = AppSplitButton(
             self.canvas_actions,
             text="Crop & Scale",
+            variant="success",
             width=198,
             height=CONTROLS.height_lg,
             command=self._crop_and_scale,

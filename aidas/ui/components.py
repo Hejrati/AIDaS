@@ -540,12 +540,16 @@ class AppSplitButton(ctk.CTkFrame):
         width: int = DEFAULT_WIDTH,
         height: int = CONTROLS.height_lg,
         bg_color=None,
+        variant: str = "primary",
     ) -> None:
         corner_radius = SHAPES.corner_radius_md
         total_width = max(self.SEGMENT_WIDTH + 48, int(width))
         divider_width = 1
         action_width = max(48, total_width - self.SEGMENT_WIDTH)
         exterior_color = bg_color or COLOR_PAIRS["surface"]
+        palette = AppButton._variant_palette(variant)
+        fill_color = palette["fg_color"]
+        text_color = palette["text_color"]
 
         super().__init__(
             master,
@@ -570,7 +574,7 @@ class AppSplitButton(ctk.CTkFrame):
         self.action_button = AppButton(
             self,
             text=text,
-            variant="primary",
+            variant=variant,
             width=action_width,
             height=height,
             corner_radius=corner_radius,
@@ -578,8 +582,8 @@ class AppSplitButton(ctk.CTkFrame):
             bg_color=exterior_color,
             background_corner_colors=(
                 exterior_color,
-                COLOR_PAIRS["primary"],
-                COLOR_PAIRS["primary"],
+                fill_color,
+                fill_color,
                 exterior_color,
             ),
             command=command,
@@ -593,7 +597,7 @@ class AppSplitButton(ctk.CTkFrame):
             width=divider_width,
             height=max(1, int(height) - 16),
             corner_radius=0,
-            fg_color=COLOR_PAIRS["on_primary"],
+            fg_color=text_color,
         )
 
         # Keep a high-resolution source so CTk can render smooth edges at
@@ -612,25 +616,25 @@ class AppSplitButton(ctk.CTkFrame):
 
         chevron = OwnedCTkImage(
             self,
-            light_image=chevron_image(COLOR_PAIRS["on_primary"][0]),
-            dark_image=chevron_image(COLOR_PAIRS["on_primary"][1]),
+            light_image=chevron_image(text_color[0]),
+            dark_image=chevron_image(text_color[1]),
             size=(self.CHEVRON_SIZE, self.CHEVRON_SIZE),
         )
         self.options_button = _SplitOptionsButton(
             self,
             text="",
             image=chevron,
-            variant="primary",
+            variant=variant,
             width=self.SEGMENT_WIDTH,
             height=height,
             corner_radius=corner_radius,
             border_width=0,
             bg_color=exterior_color,
             background_corner_colors=(
-                COLOR_PAIRS["primary"],
+                fill_color,
                 exterior_color,
                 exterior_color,
-                COLOR_PAIRS["primary"],
+                fill_color,
             ),
             command=options_command,
             anchor="center",

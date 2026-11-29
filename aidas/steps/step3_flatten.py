@@ -1986,6 +1986,11 @@ class RBatchSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         self.workers_var.set(workers)
         output_mode = self.step_frame._normalize_r_output_mode(self.output_mode_var.get())
         options = {"output_mode": output_mode}
+        existing_folders = tuple(
+            row["folder"] for row in self.__dict__.get("rows", ()) if row.get("locked")
+        )
+        if existing_folders:
+            options["existing_folders"] = existing_folders
         if getattr(self, "_override_existing_results", False):
             options["allow_existing_rdata"] = True
         self.step_frame._start_batch_r_runs(
@@ -2735,6 +2740,35 @@ class Step3Frame(SidebarStepFrame):
         return self._normalize_step4_result_folders(
             getattr(self, "step4_result_folders", ())
         )
+
+    def _step4_folders_after_batch(self, successful_folders, existing_folders):
+        """Carry a previously flattened side from the same batch with its processed mate."""
+        if not existing_folders:
+            return self._normalize_step4_result_folders(successful_folders)
+        existing_by_side = {
+            (folder.parent, folder.name.casefold()): folder
+            for folder in map(Path, existing_folders)
+        }
+        opposite_side = {"nasal": "temporal", "temporal": "nasal"}
+        handoff_folders = []
+        for folder in successful_folders:
+            ready = self._normalize_step4_result_folders([folder])
+            if not ready:
+                continue
+            peer_side = opposite_side.get(folder.name.casefold())
+            peer = existing_by_side.get((folder.parent, peer_side))
+            reusable = []
+            try:
+                if peer is not None and self._folder_has_r_data(peer):
+                    reusable = self._normalize_step4_result_folders([peer])
+            except OSError:
+                # An inaccessible old result must not block the new results.
+                pass
+            if peer_side == "nasal":
+                handoff_folders.extend(reusable + ready)
+            else:
+                handoff_folders.extend(ready + reusable)
+        return list(dict.fromkeys(handoff_folders))
 
     def _reconcile_step4_result_folders(self):
         """Forget removed outputs without treating a fresh session as invalid."""
@@ -4394,6 +4428,8 @@ class Step3Frame(SidebarStepFrame):
         output_script_path=None,
         output_mode="parallel",
         allow_existing_rdata=False,
+        *,
+        existing_folders=(),
     ):
         folders = [Path(folder) for folder in folders]
         if not folders:
@@ -4448,6 +4484,7 @@ class Step3Frame(SidebarStepFrame):
         self._busy = True
         notify_workflow_invalidated(self, 3)
         self.step4_result_folders = []
+        self._step4_existing_batch_folders = tuple(existing_folders)
         self._active_r_core_allocation = workers
         self._active_r_folder_keys = {self._folder_key(folder) for folder in folders}
         self._set_process_buttons("disabled")
@@ -5195,8 +5232,9 @@ class Step3Frame(SidebarStepFrame):
             if result["returncode"] == 0
             and result.get("outcome", "completed") == "completed"
         ]
-        self.step4_result_folders = self._normalize_step4_result_folders(
-            successful_folders
+        existing_folders = self.__dict__.pop("_step4_existing_batch_folders", ())
+        self.step4_result_folders = self._step4_folders_after_batch(
+            successful_folders, existing_folders,
         )
         self._update_continue_to_step4_button_state()
 
@@ -5210,10 +5248,8 @@ class Step3Frame(SidebarStepFrame):
                 panel.log("The previous run stopped. Starting a clean batch run.")
             # Start before returning to Tk's event loop so Step 2 cannot save
             # into the restart folders during a transient unreserved gap.
-            self._start_batch_r_runs(
-                *pending_restart,
-                allow_existing_rdata=True,
-            )
+            options = {"existing_folders": existing_folders} if existing_folders else {}
+            self._start_batch_r_runs(*pending_restart, allow_existing_rdata=True, **options)
             return
 
         pending_folders = self._pending_batch_folders
