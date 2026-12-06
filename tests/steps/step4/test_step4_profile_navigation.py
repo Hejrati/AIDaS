@@ -4,7 +4,7 @@ from unittest import mock
 
 import numpy as np
 
-from aidas.steps.step4_analyze_isez import AutoDetectionRunResult, Step4Frame
+from aidas.steps.step4_analyze_isez import AutoDetectionRunResult, ProfileBoundaryDetection, Step4Frame
 
 
 class Step4ProfileNavigationTests(unittest.TestCase):
@@ -49,8 +49,9 @@ class Step4ProfileNavigationTests(unittest.TestCase):
     def _profile_for(_image, roi):
         return np.arange(200 if roi.suffix == "04" else 80, dtype=float)
 
-    def test_opening_zoom_exposes_only_available_profiles_with_gaps(self):
+    def test_opening_zoom_exposes_all_profiles_around_review_flags_and_gaps(self):
         frame = self._frame()
+        frame.auto_detection_reviews = {"02": "Uncertain"}
         with (
             mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", side_effect=self._profile_for),
             mock.patch("aidas.steps.step4_analyze_isez.Step4ProfileZoomDialog") as constructor,
@@ -59,8 +60,9 @@ class Step4ProfileNavigationTests(unittest.TestCase):
             frame._open_profile_zoom(0)
 
         options = constructor.call_args.kwargs
-        self.assertEqual(options["navigation_indices"], [0, 3, 5])
+        self.assertEqual(options["navigation_indices"], list(range(6)))
         self.assertEqual(options["on_navigate"], frame._navigate_profile_zoom)
+        self.assertEqual(options["on_set_excluded"], frame._set_profile_zoom_exclusion)
         frame._save_current_roi.assert_not_called()
         frame._apply_profile_zoom_clicks.assert_not_called()
 
@@ -131,8 +133,8 @@ class Step4ProfileNavigationTests(unittest.TestCase):
         frame.start_var.set.assert_called_with("12")
         frame.end_var.set.assert_called_with("180")
 
-    def test_invalid_or_unavailable_target_leaves_active_editor_unchanged(self):
-        for target in (-1, 1, 6):
+    def test_invalid_target_leaves_active_editor_unchanged(self):
+        for target in (-1, 6):
             with self.subTest(target=target):
                 frame = self._frame()
                 dialog = frame._profile_zoom_dialog
@@ -147,6 +149,29 @@ class Step4ProfileNavigationTests(unittest.TestCase):
                 frame._select_roi_in_list.assert_not_called()
                 frame._render_current_roi.assert_not_called()
                 frame._close_profile_zoom.assert_not_called()
+
+    def test_navigation_loads_an_incomplete_profile_without_saving(self):
+        frame = self._frame()
+        with mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", side_effect=self._profile_for):
+            options = frame._navigate_profile_zoom(1)
+
+        self.assertEqual(frame.current_roi_idx, 1)
+        self.assertTrue(options["requires_confirmation"])
+        self.assertIsNone(options["start"])
+        self.assertIsNone(options["end"])
+        frame._save_current_roi.assert_not_called()
+
+    def test_excluded_profile_preserves_saved_bounds_and_can_update_without_closing(self):
+        frame = self._frame()
+        frame.excluded_rois = {"01"}
+        frame._set_roi_exclusion = mock.Mock(return_value=False)
+        with mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", side_effect=self._profile_for):
+            options = frame._profile_zoom_options(0)
+
+        self.assertTrue(options["excluded"])
+        self.assertEqual(options["saved_bounds"], (2, 65))
+        self.assertFalse(frame._set_profile_zoom_exclusion(0, False))
+        frame._set_roi_exclusion.assert_called_once_with(0, False, close_zoom=False)
 
     def test_navigation_without_image_leaves_editor_unchanged(self):
         frame = self._frame()
@@ -181,11 +206,11 @@ class Step4ProfileNavigationTests(unittest.TestCase):
         frame._open_automatic_profile_review()
 
         self.assertEqual(frame.current_roi_idx, 0)
-        frame._open_profile_zoom.assert_called_once_with(0, navigation_indices=[0, 3, 5])
+        frame._open_profile_zoom.assert_called_once_with(0)
         frame._save_current_roi.assert_not_called()
         frame._queue_roi_auto_save.assert_not_called()
 
-    def test_automatic_preview_only_browses_finished_peripheral_plots(self):
+    def test_automatic_preview_browses_excluded_flagged_incomplete_and_foveola_plots(self):
         frame = self._automatic_review_frame()
         frame.excluded_rois = {"01"}
         frame.roi_clicks["02"] = [10.0, 60.0]
@@ -200,9 +225,10 @@ class Step4ProfileNavigationTests(unittest.TestCase):
             frame._open_automatic_profile_review()
 
         options = constructor.call_args.kwargs
-        self.assertEqual(options["roi_index"], 3)
-        self.assertEqual(options["navigation_indices"], [3, 5])
-        self.assertIsNone(options["on_foveola"])
+        self.assertEqual(options["roi_index"], 0)
+        self.assertEqual(options["navigation_indices"], list(range(21)))
+        self.assertTrue(options["excluded"])
+        self.assertEqual(options["on_foveola"], frame._continue_to_foveola)
         self.assertTrue(frame._automatic_profile_review_opened)
 
     def test_flagged_profile_without_preview_opens_with_empty_boundaries(self):
@@ -212,32 +238,57 @@ class Step4ProfileNavigationTests(unittest.TestCase):
             options = frame._profile_zoom_options(2)
 
         self.assertTrue(options["review_required"])
-        self.assertTrue(options["review_has_more"])
         self.assertIsNone(options["start"])
         self.assertIsNone(options["end"])
 
-    def test_confirmed_review_opens_next_at_idle_only_in_same_context(self):
-        for switch_image in (False, True):
-            with self.subTest(switch_image=switch_image):
-                frame = self._frame()
-                dialog = frame._profile_zoom_dialog
-                dialog.review_confirmed = True
-                del frame._profile_zoom_closed
-                frame._roi_context_generation = 1
-                frame.auto_detection_reviews = {"03": "Manual"}
-                frame.after_idle = mock.Mock()
-                frame._open_profile_zoom = mock.Mock()
+    def test_wider_estimate_previews_match_and_yield_to_manual_edits(self):
+        frame = self._frame()
+        del frame._roi_overview_result
+        frame.auto_detection_reviews = {"03": ProfileBoundaryDetection(
+            start=80, peak=97, end=115, confidence=0.98, accepted=False, prominence=5.0,
+            quadratic_r2=0.92, reason="Confirm the wider End suggestion.", extended_end_search=True,
+        )}
+        with (
+            mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", return_value=np.arange(150, dtype=float)),
+            mock.patch("aidas.steps.step4_analyze_isez.analyze_and_save_roi") as preview,
+        ):
+            for active_index in (0, 2):
+                frame.current_roi_idx = active_index
+                frame.profile_clicks = []
+                self.assertIs(frame._roi_overview_result(2), preview.return_value)
+                preview.assert_called_with(
+                    frame.image, frame.rois[2], start_click=80, end_click=115, adjust_bounds=True,
+                )
+            options = frame._profile_zoom_options(2)
+            self.assertEqual((options["start"], options["end"]), (80, 115))
+            self.assertTrue(options["review_required"])
+            self.assertIsNone(options["saved_bounds"])
+            self.assertNotIn("03", frame.roi_clicks)
+            self.assertNotIn("03", frame.completed)
+            frame.current_roi_idx = 0
+            frame.roi_clicks["03"] = [82.0, 112.0]
+            options = frame._profile_zoom_options(2)
+            self.assertIs(frame._roi_overview_result(2), preview.return_value)
+            preview.assert_called_with(
+                frame.image, frame.rois[2], start_click=82, end_click=112, adjust_bounds=True,
+            )
+            self.assertIsNone(frame._roi_overview_result(1))
 
-                frame._profile_zoom_closed(dialog)
-                self.assertIsNone(frame._profile_zoom_dialog)
-                if switch_image:
-                    frame._roi_context_generation += 1
-                frame.after_idle.call_args.args[0]()
+        self.assertEqual((options["start"], options["end"]), (82, 112))
 
-                if switch_image:
-                    frame._open_profile_zoom.assert_not_called()
-                else:
-                    frame._open_profile_zoom.assert_called_once_with(2)
+    def test_closing_review_resumes_grid_highlights_without_opening_other_flags(self):
+        frame = self._frame()
+        dialog = frame._profile_zoom_dialog
+        del frame._profile_zoom_closed
+        frame.auto_detection_reviews = {"03": "Manual"}
+        frame.after_idle = mock.Mock()
+        frame._start_roi_review_pulse = mock.Mock()
+
+        frame._profile_zoom_closed(dialog)
+
+        self.assertIsNone(frame._profile_zoom_dialog)
+        frame._start_roi_review_pulse.assert_called_once_with()
+        frame.after_idle.assert_not_called()
 
     def test_new_detection_run_reopens_review_after_the_previous_review_closed(self):
         frame = self._automatic_review_frame()
@@ -253,18 +304,18 @@ class Step4ProfileNavigationTests(unittest.TestCase):
         frame._apply_auto_detection_run(result)
         frame._apply_auto_detection_run(result)
 
-        preview = mock.call(0, navigation_indices=[0, 3, 5])
+        preview = mock.call(0)
         self.assertEqual(frame._open_profile_zoom.call_args_list, [preview, preview])
         self.assertEqual(frame.current_roi_idx, 0)
         frame._save_current_roi.assert_not_called()
 
-    def test_automatic_review_skips_missing_previews_and_never_opens_fovea(self):
+    def test_automatic_review_starts_at_first_roi_when_peripheral_results_exist(self):
         frame = self._automatic_review_frame()
         frame.completed = {"04": object(), "fovea": object()}
 
         frame._open_automatic_profile_review()
 
-        frame._open_profile_zoom.assert_called_once_with(3, navigation_indices=[3])
+        frame._open_profile_zoom.assert_called_once_with(0)
         frame._automatic_profile_review_opened = False
         frame.completed = {"fovea": object()}
         frame.auto_detection_reviews = {"fovea": "Manual"}
@@ -274,6 +325,17 @@ class Step4ProfileNavigationTests(unittest.TestCase):
 
         frame._review_next_plot()
         frame._open_profile_zoom.assert_called_once_with(20)
+
+    def test_automatic_review_leaves_grid_open_when_peripheral_results_all_need_review(self):
+        frame = self._automatic_review_frame()
+        frame.completed = {}
+        frame.auto_detection_reviews = {"02": "Uncertain", "fovea": "Manual"}
+
+        frame._open_automatic_profile_review()
+        frame._open_profile_zoom.assert_not_called()
+
+        frame._review_next_plot()
+        frame._open_profile_zoom.assert_called_once_with(1)
 
     def test_automatic_review_waits_for_loading_and_respects_finished_or_destroyed_files(self):
         for name in ("_stack_building", "_stack_build_complete", "_step4_destroying", "_batch_roi_open_cancel"):
@@ -298,7 +360,7 @@ class Step4ProfileNavigationTests(unittest.TestCase):
             frame._active_batch_roi_tab = key
             frame._open_automatic_profile_review()
 
-        preview = mock.call(0, navigation_indices=[0, 3, 5])
+        preview = mock.call(0)
         self.assertEqual(frame._open_profile_zoom.call_args_list, [preview, preview])
 
     def test_foveola_action_selects_manual_roi_without_saving(self):

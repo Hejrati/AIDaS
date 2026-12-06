@@ -67,6 +67,16 @@ class Step4ExclusionTests(unittest.TestCase):
         frame._toggle_roi_exclusion(0)
         self.assertFalse(frame._all_rois_completed())
 
+    def test_explicit_exclusion_is_idempotent_and_can_keep_the_zoom_open(self):
+        frame = self.frame
+        self.assertTrue(frame._set_roi_exclusion(0, True, close_zoom=False))
+        self.assertTrue(frame._set_roi_exclusion(0, True, close_zoom=False))
+        frame._refresh_roi_list.assert_called_once()
+        frame._close_profile_zoom.assert_not_called()
+        frame._stack_building = True
+        self.assertTrue(frame._set_roi_exclusion(0, False, close_zoom=False))
+        self.assertEqual(frame.excluded_rois, {"01"})
+
     def test_all_excluded_rois_are_ready_without_fabricated_results(self):
         frame = self.frame
         frame.excluded_rois = {"01", "02"}

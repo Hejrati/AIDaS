@@ -67,6 +67,22 @@ class BatchStackBuildingTests(unittest.TestCase):
             text="Build Stack (2/4 ready to build)")
         self.frame.build_stacks_button.state.assert_called_with(["disabled"])
 
+    def test_pending_review_on_another_tab_disables_build_until_excluded(self):
+        state = self.states["unfinished"]
+        state["auto_detection_reviews"] = {"02": "Check both boundaries"}
+        self.frame._build_stack_tooltip = SimpleNamespace(text="")
+
+        self.frame._update_build_stack_button_state()
+
+        self.frame.build_stacks_button.state.assert_called_with(["disabled"])
+        self.assertIn("Confirm or exclude every plot marked for review", self.frame._build_stack_tooltip.text)
+
+        state["excluded_rois"] = {"02"}
+        self.frame._update_build_stack_button_state()
+
+        self.frame.build_stacks_button.state.assert_called_with(["!disabled"])
+        self.assertEqual(self.frame._build_stack_tooltip.text, "Build output stacks for every ready file.")
+
     def test_one_click_builds_every_ready_tab_and_skips_unfinished_and_built(self):
         self.frame._build_stack_outputs()
         self.assertTrue(self.frame._stack_building)

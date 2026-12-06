@@ -64,13 +64,15 @@ def _restart_frame() -> Step4Frame:
     frame._active_batch_roi_tab = "tab-a"
     frame.batch_roi_notebook = None
     frame.batch_roi_tab_states = {"tab-a": {"loaded": True, "complete": True}}
+    frame._batch_roi_selection = None
+    frame._roi_context_generation = 0
     frame._plot_theme_signature = lambda: ("theme",)
     for method in (
         "_hide_grid_notice", "_hide_roi_grid_hint", "_close_profile_zoom", "_cancel_roi_update_animations",
         "_refresh_roi_list", "_select_roi_in_list", "_render_current_roi",
         "_update_active_batch_roi_tab_progress", "_update_build_stack_button_state",
         "_update_continue_to_step5_button_state", "_update_auto_detect_button_state",
-        "_update_clear_button_state", "_update_confirm_button_state",
+        "_update_roi_exclusion_button_state", "_update_confirm_button_state",
     ):
         setattr(frame, method, mock.Mock())
     frame.after_cancel = mock.Mock()
@@ -135,6 +137,23 @@ class Step4ResetLifecycleTests(unittest.TestCase):
         frame._finish_stack_build.assert_not_called()
         self.assertEqual(frame.completed, {})
 
+    def test_restart_prompt_offers_one_file_all_files_and_cancel(self):
+        frame = _restart_frame()
+        frame.batch_roi_tab_states["tab-b"] = {"complete": True}
+        frame._restart_current_file = mock.Mock()
+        for action, expected in (("current", False), ("all", True), (None, None)):
+            with self.subTest(action=action), mock.patch(
+                "aidas.steps.step4_analyze_isez._choose_step4_action", return_value=action,
+            ) as choose:
+                frame._restart_current_file.reset_mock()
+                frame._request_roi_restart()
+                labels = [option[1] for option in choose.call_args.args[-1]]
+                self.assertEqual(labels, ["Restart this file", "Restart all files"])
+                if expected is None:
+                    frame._restart_current_file.assert_not_called()
+                else:
+                    frame._restart_current_file.assert_called_once_with(all_files=expected)
+
     def test_destroyed_canvas_is_not_restored_from_a_tab_cache(self):
         frame = object.__new__(Step4Frame)
         widget = SimpleNamespace(winfo_exists=lambda: False)
@@ -193,6 +212,7 @@ class Step4ResetLifecycleTests(unittest.TestCase):
             import customtkinter as ctk
             import numpy as np
             from aidas.steps.step4_analyze_isez import AutoDetectionRunResult, Step4Frame
+            from aidas.ui.theme import COLOR_PAIRS
             from aidas.utils.io_utils import write_analyze
             from tests.support.step4 import settle_roi_tab
 
@@ -243,13 +263,13 @@ class Step4ResetLifecycleTests(unittest.TestCase):
                 assert frame._auto_detection_events is None
                 assert frame._stack_build_events is None
                 for button in (frame.auto_detect_button, frame.build_stacks_button,
-                               frame.continue_to_step5_button, frame.clear_button,
+                               frame.continue_to_step5_button, frame.roi_exclusion_button,
                                frame.previous_roi_button, frame.next_roi_button):
                     assert 'disabled' in button.state(), f'{button} remained actionable without an image.'
                 assert frame.empty_placeholder.winfo_exists()
                 for iid in frame.roi_table.get_children(''):
                     values = frame.roi_table.item(iid, 'values')
-                    assert '!' not in values[0], 'Closed-file review badge remained in ROI table.'
+                    assert 'roi_review' not in frame.roi_table.item(iid, 'tags'), 'Closed-file review styling remained.'
                     assert all(value == '' for value in values[1:]), 'Closed-file measurements remained.'
 
             try:
@@ -275,6 +295,29 @@ class Step4ResetLifecycleTests(unittest.TestCase):
                     second_canvas = frame.canvas
                     second_figure = frame.figure
                     second_widget = second_canvas.get_tk_widget()
+                    frame.roi_clicks['01'] = [20., 36.]
+                    frame.auto_detection_reviews['01'] = 'Review this plot'
+                    frame.excluded_rois.add('02')
+                    frame._sync_active_batch_roi_state()
+                    second_state = frame.batch_roi_tab_states[tabs[1]]
+                    frame.batch_roi_notebook.select(tabs[0])
+                    settle()
+
+                    frame._restart_current_file()
+                    assert second_state['roi_clicks'] == {'01': [20., 36.]}
+                    assert second_state['excluded_rois'] == {'02'}
+                    frame._restart_current_file(all_files=True)
+                    assert frame.auto_detect_button.cget('fg_color') == COLOR_PAIRS['success_button']
+                    assert 'disabled' not in frame.auto_detect_button.state()
+                    assert saved_output.read_bytes() == b'already saved user output'
+                    assert not second_state['complete'] and not second_state['roi_clicks']
+                    assert not second_state['auto_detection_reviews'] and not second_state['excluded_rois']
+                    frame.batch_roi_notebook.select(tabs[1])
+                    settle()
+                    assert frame.canvas is second_canvas
+                    assert frame.current_path == paths[1]
+                    assert not frame.roi_clicks and not frame.excluded_rois and not frame.auto_detection_reviews
+                    assert frame.auto_detect_button.cget('fg_color') == COLOR_PAIRS['success_button']
                     frame.batch_roi_notebook.select(tabs[0])
                     settle()
 

@@ -72,7 +72,29 @@ class Step4CompletionTests(unittest.TestCase):
         frame.build_stacks_button.configure.assert_called_with(text="Build Stack (0/1 ready to build)")
         frame.build_stacks_button.set_variant.assert_called_once_with("secondary")
         frame.build_stacks_button.state.assert_called_once_with(["disabled"])
-        frame.auto_detect_button.set_variant.assert_called_once_with("primary")
+        frame.auto_detect_button.set_variant.assert_called_once_with("success")
+
+    def test_fresh_active_tab_highlights_auto_detect_while_other_tab_can_build(self):
+        frame = object.__new__(Step4Frame)
+        frame.image = object()
+        frame.current_path = Path("nasal/_flat_LIGHT.hdr")
+        frame.rois = [mock.Mock(suffix="01")]
+        frame.completed = {}
+        frame.batch_roi_notebook = object()
+        frame._active_batch_roi_tab = "nasal"
+        frame.batch_roi_tab_states = {
+            "nasal": {},
+            "temporal": {"completed": {"01": object()}},
+        }
+        frame._stack_building = False
+        frame._stack_build_complete = False
+        frame.auto_detect_button = mock.Mock()
+        frame.build_stacks_button = mock.Mock()
+
+        frame._update_build_stack_button_state()
+
+        frame.auto_detect_button.set_variant.assert_called_once_with("success")
+        frame.build_stacks_button.state.assert_called_once_with(["!disabled"])
 
     def test_build_stack_shows_empty_state_when_no_image_is_open(self):
         frame = object.__new__(Step4Frame)
@@ -157,17 +179,15 @@ class Step4CompletionTests(unittest.TestCase):
         self.assertEqual(Step4Frame.ROI_TABLE_VISIBLE_ROWS, 3)
         self.assertIn("height=self.ROI_TABLE_VISIBLE_ROWS", source)
 
-    def test_roi_navigation_places_described_erase_action_between_previous_and_next(self):
+    def test_roi_navigation_places_exclusion_between_previous_and_next(self):
         source = inspect.getsource(Step4Frame._build_ui)
         previous = source.index("self.previous_roi_button = action_button")
-        erase = source.index("self.clear_button = action_button")
+        exclusion = source.index("self.roi_exclusion_button = action_button")
         next_button = source.index("self.next_roi_button = action_button")
 
-        self.assertLess(previous, erase)
-        self.assertLess(erase, next_button)
-        self.assertIn('"Erase"', source[erase:next_button])
-        self.assertIn("Erase the current ROI selection and saved result", source[erase:next_button])
-        self.assertIn("column=1", source[erase:next_button])
+        self.assertLess(previous, exclusion)
+        self.assertLess(exclusion, next_button)
+        self.assertIn("column=1", source[exclusion:next_button])
         self.assertIn("column=2", source[next_button:])
 
     def test_main_roi_controls_do_not_show_start_end_entries_or_confirm_button(self):
@@ -251,7 +271,9 @@ class Step4CompletionTests(unittest.TestCase):
         source = inspect.getsource(Step4Frame._show_grid_notice)
 
         self.assertIn('text="Open results folder"', source)
-        self.assertIn('text="Restart this file"', source)
+        self.assertIn('"Restart plots..."', source)
+        self.assertIn('"Restart this file"', source)
+        self.assertIn("command=self._request_roi_restart", source)
         self.assertIn("self._completion_notice_button_action()", source)
         self.assertIn("command=button_command", source)
         self.assertNotIn("_step4_completion_label", source)

@@ -604,6 +604,33 @@ class Step4ProfileZoomHelpersTests(unittest.TestCase):
             dialog._update_closed_boundary()
             self.assertEqual(dialog.ax.get_xlim(), stable_limits)
 
+    def test_review_zoom_includes_the_whole_trace_with_and_without_a_flat_selection(self):
+        dialog, _image, _roi, original = self._normalized_zoom_dialog()
+        dialog._review_required = True
+        dialog._adjust_bounds = False
+        dialog.profile[0] = -100
+        dialog.profile[-1] = 400
+        expected_x = np.arange(1, original.size + 1)
+
+        for flat_selection in (False, True):
+            with self.subTest(flat_selection=flat_selection):
+                if flat_selection:
+                    dialog.profile[dialog._start - 1:dialog._end] = 10
+                dialog._draw_profile()
+                np.testing.assert_array_equal(dialog._context_curve.get_xdata(), expected_x)
+                context_y = dialog._context_curve.get_ydata()
+                self.assertGreater(context_y[-1], context_y[0])
+                self.assertEqual(dialog.ax.get_xlim(), (0, original.size + 1))
+                low, high = dialog.ax.get_ylim()
+                self.assertLess(low, min(context_y))
+                self.assertGreater(high, max(context_y))
+                np.testing.assert_array_equal(dialog._start_line.get_xdata(), [dialog._start] * 2)
+                np.testing.assert_array_equal(dialog._end_line.get_xdata(), [dialog._end] * 2)
+
+        dialog._move_boundary("start", 5, refresh_measurements=False)
+        self.assertEqual(dialog._start, 5)
+        self.assertEqual(dialog.ax.get_xlim(), (0, original.size + 1))
+
     def test_drag_keeps_sample_mapping_fixed_until_release_refits_context(self):
         dialog, image, roi, _original = self._normalized_zoom_dialog()
         dialog.figure.canvas.draw()

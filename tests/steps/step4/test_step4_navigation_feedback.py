@@ -10,6 +10,7 @@ import customtkinter as ctk
 import numpy as np
 
 from aidas.steps.step4_analyze_isez import RESULTS_HEADERS, Step4ProfileZoomDialog
+from aidas.ui.theme import COLOR_PAIRS
 
 
 class _QuietRoot(ctk.CTk):
@@ -39,7 +40,7 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
             "adjust_bounds": False,
         }
 
-    def _open_dialog(self, *, feedback_ms=None, navigation=True, **options):
+    def _open_dialog(self, *, feedback_ms=None, navigation=True, navigation_indices=None, **options):
         size_window = Step4ProfileZoomDialog._size_and_center_on_active_screen
 
         def invisible_size(dialog):
@@ -51,7 +52,7 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
                 self.root, **(self._profile_options(0) | options),
                 on_preview=lambda *_args, **_kwargs: {k: 1.0 for k in RESULTS_HEADERS[1:]},
                 on_apply=mock.Mock(return_value=True), on_save=mock.Mock(return_value=True),
-                on_close=mock.Mock(), navigation_indices=[0, 3, 5],
+                on_close=mock.Mock(), navigation_indices=navigation_indices or [0, 3, 5],
                 on_navigate=self.navigate if navigation else None,
             )
         if feedback_ms is not None:
@@ -59,37 +60,54 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         self.root.update()
         return self.dialog
 
-    def test_review_can_confirm_suggested_boundaries_without_editing(self):
-        dialog = self._open_dialog(review_required=True, review_has_more=True)
+    def test_confirm_advances_to_the_adjacent_plot_only_after_a_successful_save(self):
+        dialog = self._open_dialog(review_required=True, navigation_indices=[0, 1, 2])
         dialog._on_save_callback.side_effect = [False, True]
+        self.navigate.side_effect = lambda index: self._profile_options(index) | {"review_required": index == 2}
 
         self.assertIn("Confirm them as shown", dialog.instructions_label.cget("text"))
-        self.assertEqual(dialog.save_button.cget("text"), "Confirm and review next")
+        self.assertEqual(dialog.save_button.cget("text"), "Confirm and Next")
+        self.assertEqual(dialog.save_button.cget("fg_color"), COLOR_PAIRS["success_button"])
         self.assertEqual(dialog.save_button.cget("state"), "normal")
         self.assertFalse(dialog.apply_button.winfo_manager())
-        self.assertFalse(dialog.plot_number_label.winfo_ismapped())
+        self.assertTrue(dialog.plot_number_label.winfo_ismapped())
+        self.assertEqual(dialog.next_plot_button.cget("state"), "normal")
 
         dialog.save_button.invoke()
 
         self.assertTrue(dialog.winfo_exists())
-        self.assertFalse(dialog.review_confirmed)
+        self.navigate.assert_not_called()
         self.assertEqual(dialog.save_button.cget("state"), "normal")
 
         dialog.save_button.invoke()
+        self._wait_for_navigation()
 
-        self.assertFalse(dialog.winfo_exists())
-        self.assertTrue(dialog.review_confirmed)
+        self.assertTrue(dialog.winfo_exists())
+        self.assertEqual(dialog.roi_index, 1)
+        self.assertFalse(dialog._review_required)
+        self.navigate.assert_called_once_with(1)
         self.assertEqual(
             dialog._on_save_callback.call_args_list,
             [mock.call(0, 20, 70, adjust_bounds=False)] * 2,
         )
-        dialog._on_close_callback.assert_called_once_with(dialog)
+        dialog._on_close_callback.assert_not_called()
+        for button in (dialog.previous_plot_button, dialog.next_plot_button):
+            self.assertEqual(button.cget("fg_color"), COLOR_PAIRS["primary"])
+            self.assertEqual(button.cget("hover_color"), COLOR_PAIRS["primary_hover"])
+            self.assertEqual(button.cget("border_color"), COLOR_PAIRS["primary"])
+            self.assertEqual(button.cget("text_color"), COLOR_PAIRS["on_primary"])
+
+        dialog.previous_plot_button.invoke()
+        self._wait_for_navigation()
+        self.assertEqual(dialog.roi_index, 0)
+        self.assertFalse(dialog._review_required)
+        self.assertFalse(dialog._has_pending_changes())
 
     def test_review_requires_two_distinct_points_when_there_is_no_suggestion(self):
-        dialog = self._open_dialog(start=None, end=None, review_required=True)
+        dialog = self._open_dialog(start=None, end=None, review_required=True, navigation_indices=[0])
 
         self.assertIn("Select the Start and End points", dialog.instructions_label.cget("text"))
-        self.assertEqual(dialog.save_button.cget("text"), "Confirm and finish review")
+        self.assertEqual(dialog.save_button.cget("text"), "Confirm and Close")
         self.assertEqual(dialog.save_button.cget("state"), "disabled")
         self.assertFalse(dialog._start_line.get_visible())
         self.assertFalse(dialog._end_line.get_visible())
@@ -108,6 +126,8 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         self.assertTrue(dialog._end_line.get_visible())
         dialog.save_button.invoke()
         dialog._on_save_callback.assert_called_once_with(0, 20, 70, adjust_bounds=False)
+        dialog._on_close_callback.assert_called_once_with(dialog)
+        self.navigate.assert_not_called()
 
     def _wait_for(self, predicate, message="Navigation did not finish"):
         deadline = time.monotonic() + 3
@@ -215,6 +235,48 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         dialog._on_apply_callback.assert_not_called()
         dialog._on_save_callback.assert_not_called()
 
+    def test_previous_and_next_visit_flagged_incomplete_and_excluded_profiles(self):
+        dialog = self._open_dialog(feedback_ms=0, navigation_indices=[0, 1, 2, 3])
+
+        def load(index):
+            options = self._profile_options(index)
+            if index in (1, 2):
+                options.update(start=None, end=None, requires_confirmation=True, review_required=index == 1)
+            if index == 3:
+                options["excluded"] = True
+            return options
+
+        self.navigate.side_effect = load
+        for direction, expected in (("Right", 1), ("Right", 2), ("Right", 3), ("Left", 2), ("Left", 1), ("Left", 0)):
+            with self.subTest(direction=direction, expected=expected):
+                self._key(direction)
+                self._wait_for_navigation()
+                self.assertEqual(dialog.roi_index, expected)
+                self.assertTrue(dialog.plot_number_label.winfo_ismapped())
+        dialog._on_apply_callback.assert_not_called()
+        dialog._on_save_callback.assert_not_called()
+
+    def test_exclusion_toggle_keeps_the_profile_open_and_preserves_measurements(self):
+        set_excluded = mock.Mock(side_effect=lambda _index, excluded: excluded)
+        dialog = self._open_dialog(on_set_excluded=set_excluded, can_change_exclusion=True)
+        dialog._move_boundary("start", 25, refresh_measurements=True)
+        values = {name: variable.get() for name, variable in dialog.measurement_vars.items()}
+        self.assertEqual(dialog.exclusion_button.cget("text"), "Exclude")
+
+        dialog.exclusion_button.invoke()
+
+        self.assertTrue(dialog.winfo_exists())
+        self.assertEqual(dialog.exclusion_button.cget("text"), "Include")
+        self.assertEqual(dialog.save_button.cget("state"), "disabled")
+        self.assertEqual({name: variable.get() for name, variable in dialog.measurement_vars.items()}, values)
+
+        dialog.exclusion_button.invoke()
+
+        self.assertEqual(dialog.exclusion_button.cget("text"), "Exclude")
+        self.assertEqual(dialog.save_button.cget("state"), "normal")
+        self.assertEqual((dialog._start, dialog._end), (25, 70))
+        self.assertEqual(set_excluded.call_args_list, [mock.call(0, True), mock.call(0, False)])
+
     def test_old_release_cannot_clear_feedback_for_a_new_navigation(self):
         dialog = self._open_dialog(feedback_ms=10000)
         dialog.next_plot_button.invoke()
@@ -251,6 +313,8 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
 
     def test_endpoints_and_unavailable_navigation_never_latch_feedback(self):
         dialog = self._open_dialog(feedback_ms=0)
+        self.assertEqual(dialog.previous_plot_button.cget("fg_color"), COLOR_PAIRS["surface_subtle"])
+        self.assertEqual(dialog.next_plot_button.cget("fg_color"), COLOR_PAIRS["primary"])
         self._key("Left")
         self.navigate.assert_not_called()
         self.assertFalse(dialog.previous_plot_button._is_visually_pressed())
@@ -259,9 +323,11 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
             self._key("Right")
             self._wait_for_navigation()
             self.assertEqual(dialog.roi_index, target)
+            self.assertEqual(dialog.previous_plot_button.cget("fg_color"), COLOR_PAIRS["primary"])
         self._key("Right")
         self.assertEqual(self.navigate.call_count, 2)
         self.assertEqual(dialog.next_plot_button.cget("state"), "disabled")
+        self.assertEqual(dialog.next_plot_button.cget("fg_color"), COLOR_PAIRS["surface_subtle"])
         self.assertFalse(dialog.next_plot_button._is_visually_pressed())
         dialog._on_navigate_callback = None
         self._key("Left")

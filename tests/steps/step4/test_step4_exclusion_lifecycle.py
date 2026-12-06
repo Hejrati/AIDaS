@@ -17,17 +17,21 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
             import gc
             import threading
             import time
+            from tkinter import ttk
             from unittest import mock
             import customtkinter as ctk
             import numpy as np
             from matplotlib.backend_bases import MouseEvent
             from openpyxl import load_workbook
+            from PIL import ImageColor
             from aidas.services.step4_compiler import compile_step4_results
             from aidas.services.step4_results import STEP4_RESULTS_HEADERS, read_step4_measurements
             from aidas.steps import step4_analyze_isez as module
+            from aidas.ui.theme import COLOR_PAIRS, apply_appearance_mode
 
             # Tk finalizers must stay on this owning thread, not the writer.
             gc.disable()
+            ctk.set_appearance_mode('Light')
             root = ctk.CTk()
             root.withdraw()
             root.attributes('-alpha', 0.0)
@@ -71,6 +75,29 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                 frame._on_profile_click(event)
                 if process_events:
                     root.update()
+            def click_table_cell(index, column='#0', *, process_events=True):
+                table = frame.roi_table
+                bounds = table.bbox(str(index), column)
+                assert bounds, (index, column)
+                x, y, width, height = bounds
+                table.event_generate('<Button-1>', x=x + width // 2, y=y + height // 2)
+                table.event_generate('<ButtonRelease-1>', x=x + width // 2, y=y + height // 2)
+                if process_events:
+                    root.update()
+            def assert_table_checkbox(iid, state):
+                image = frame._roi_checkbox_images[state]
+                assert tuple(map(str, frame.roi_table.item(iid, 'image'))) == (str(image),)
+            def assert_header_checkbox(state):
+                image = frame._roi_checkbox_images[state]
+                assert tuple(map(str, frame.roi_table.heading('#0', 'image'))) == (str(image),)
+            def click_table_header():
+                table = frame.roi_table
+                x, y, width, _ = table.bbox('0', '#0')
+                x += width // 2
+                assert table.identify_region(x, y - 1) == 'heading'
+                table.event_generate('<Button-1>', x=x, y=y - 1)
+                table.event_generate('<ButtonRelease-1>', x=x, y=y - 1)
+                root.update()
             samples = np.arange(450)
             profile = 100 + 200 * np.exp(-((samples - 88) / 8) ** 2)
             volume = np.repeat(profile[None, :, None], 3000, axis=2)
@@ -90,35 +117,138 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     root.deiconify()
                     wait_until(lambda: frame._batch_roi_selection is None)
                     tabs = frame.batch_roi_notebook.tabs()
+                    exclusion_button = frame.roi_exclusion_button
+                    assert exclusion_button.cget('text') == 'Exclude'
+                    assert exclusion_button.cget('state') == 'normal'
+                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['warning']
+                    exclude_icon = exclusion_button.cget('image')
+                    assert exclude_icon is frame._roi_inclusion_icons['Exclude']
+                    for button in (frame.previous_roi_button, frame.next_roi_button):
+                        assert button.cget('fg_color') == COLOR_PAIRS['primary_soft']
+                        assert button.cget('border_color') == COLOR_PAIRS['primary']
+                        icon = button.cget('image')
+                        for appearance, icon_color in zip(('light_image', 'dark_image'), COLOR_PAIRS['link']):
+                            visible_colors = {rgba[:3] for _, rgba in icon.cget(appearance).getcolors() if rgba[3]}
+                            assert visible_colors == {ImageColor.getrgb(icon_color)}
 
                     # All real ROIs start checked and included, even before a
                     # measurement is saved. Unchecking excludes the ROI.
                     assert frame.excluded_rois == set()
                     assert all(cell['exclude_tick'].get_visible()
                                for cell in frame.ax_roi_grid._aidas_grid_cells[:len(frame.rois)])
+                    for iid, label in zip(frame.roi_table.get_children(), ('01', '02', '03'), strict=True):
+                        assert_table_checkbox(iid, 'checked')
+                        assert frame.roi_table.item(iid, 'values')[0] == label
+                    assert frame.roi_table.column('Major', 'width') < 70
+                    assert frame.roi_table.column('roi', 'width') < 50
+
+                    checked = frame._roi_checkbox_images['checked']
+                    apply_appearance_mode('Dark', root=root, style=ttk.Style(root))
+                    assert checked.get(7, 4) == ImageColor.getrgb(COLOR_PAIRS['surface_elevated'][1])
+                    assert_table_checkbox('0', 'checked')
+                    assert frame.roi_table.selection() == ('0',)
+                    table = frame.roi_table
+                    x, y, width, height = table.bbox('0', '#0')
+                    start = x + (width - checked.width()) // 2
+                    assert [px for px in range(x, x + width)
+                            if table.identify_element(px, y + height // 2) == 'image'] == list(
+                                range(start, start + checked.width()))
 
                     # A measured ROI remains reversible before stack creation.
                     save_roi(0)
                     first_result = frame.completed['01']
+                    assert_header_checkbox('checked')
+                    click_table_header()
+                    assert frame.excluded_rois == {'01', '02', '03'}
+                    assert frame._active_batch_roi_tab == tabs[0]
+                    assert_header_checkbox('unchecked')
+                    click_table_header()
+                    assert frame.excluded_rois == set()
+                    assert frame.completed['01'] is first_result
+                    assert_header_checkbox('checked')
                     tick_roi(0)
                     assert frame.excluded_rois == {'01'}
+                    assert_header_checkbox('mixed')
                     assert not frame.ax_roi_grid._aidas_grid_cells[0]['exclude_tick'].get_visible()
                     assert frame.completed['01'] is first_result
+                    assert_table_checkbox('0', 'unchecked')
                     assert all(value == '' for value in frame.roi_table.item('0', 'values')[1:])
+                    assert exclusion_button.cget('text') == 'Include'
+                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['primary']
+                    assert exclusion_button.cget('image') is frame._roi_inclusion_icons['Include']
+                    assert exclusion_button.cget('image') is not exclude_icon
+                    frame.roi_table.focus_force()
+                    root.update()
+                    assert frame.roi_table.selection() == ('0',)
+                    frame.roi_table.event_generate('<KeyPress-space>')
+                    frame.roi_table.event_generate('<KeyRelease-space>')
+                    root.update()
+                    assert frame.excluded_rois == set()
+                    assert frame.completed['01'] is first_result
+                    assert frame.ax_roi_grid._aidas_grid_cells[0]['exclude_tick'].get_visible()
+                    assert_table_checkbox('0', 'checked')
+                    assert all(value not in ('', 'N/A') for value in frame.roi_table.item('0', 'values')[1:])
+                    assert exclusion_button.cget('text') == 'Exclude'
+                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['warning']
+                    assert exclusion_button.cget('image') is exclude_icon
+                    exclusion_button.invoke()
+                    assert frame.excluded_rois == {'01'}
+                    frame.next_roi_button.invoke()
+                    root.update()
+                    assert frame.current_roi_idx == 1
+                    assert exclusion_button.cget('text') == 'Exclude'
+                    click_table_cell(0, '#1')
+                    assert frame.current_roi_idx == 0
+                    assert frame.excluded_rois == {'01'}
+                    assert exclusion_button.cget('text') == 'Include'
                     # A double-click arrives after a first click. It must not
                     # toggle a second time or open the zoom editor.
                     tick_roi(0, double=True)
                     assert frame.excluded_rois == {'01'}
                     assert frame._profile_zoom_dialog is None
                     save_roi(1)
-                    tick_roi(2)
+
+                    assert all(value == '' for value in table.item('2', 'values')[1:])
+                    frame.auto_detection_reviews['03'] = module.ProfileBoundaryDetection(
+                        start=76, peak=88, end=100, confidence=0.9, accepted=False,
+                        prominence=5.0, quadratic_r2=0.9, reason='Check the boundaries', extended_end_search=True,
+                    )
+                    frame._refresh_roi_list()
+                    preview = frame._roi_overview_result(2)
+                    assert preview is not None
+                    expected = frame._result_metric_values(preview)
+                    assert all(expected)
+                    assert table.item('2', 'values') == ('03', *expected)
+                    assert '03' not in frame.completed
+
+                    # Excluding the last plot under review opens Temporal after the click.
+                    frame.auto_detection_reviews['03'] = 'Check the boundaries'
+                    frame._refresh_roi_list()
+                    root.update()
+                    assert table.item('2', 'tags') == ('roi_review',)
+                    review_label, *review_values = table.item('2', 'values')
+                    assert review_label == '03'
+                    assert all(value == 'N/A' for value in review_values)
+                    assert str(table.tag_configure('roi_review', 'background')) == COLOR_PAIRS['warning_soft'][1]
+                    assert frame.build_stacks_button.cget('state') == 'disabled'
+                    assert 'Confirm or exclude every plot marked for review' in frame._build_stack_tooltip.text
+                    click_table_cell(2, '#1')
+                    assert str(table.cget('style')) == 'Review.Step4ROI.Treeview', frame.current_roi_idx
+                    assert ttk.Style(root).lookup(table.cget('style'), 'background', ('selected',)) == COLOR_PAIRS['warning'][1]
+                    click_table_cell(1, '#1')
+                    assert str(table.cget('style')) == 'Step4ROI.Treeview', frame.current_roi_idx
+                    root.update()
+                    assert frame._active_batch_roi_tab == tabs[0]
+                    click_table_cell(2, process_events=False)
+                    assert frame._active_batch_roi_tab == tabs[0]
                     assert frame.current_roi_idx == 1
+                    assert frame.roi_table.selection() == ('1',)
+                    assert_table_checkbox('2', 'unchecked')
                     assert '03' not in frame.completed
                     assert frame._all_rois_completed()
 
-                    frame.next_image_button.invoke()
-                    wait_until(lambda: frame._batch_roi_selection is None)
-                    assert frame._active_batch_roi_tab == tabs[1]
+                    wait_until(lambda: frame._active_batch_roi_tab == tabs[1]
+                               and frame._batch_roi_selection is None)
                     assert frame.excluded_rois == set()
                     assert all(cell['exclude_tick'].get_visible()
                                for cell in frame.ax_roi_grid._aidas_grid_cells[:len(frame.rois)])
@@ -127,6 +257,8 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     assert '01' not in frame.completed
                     save_roi(1)
                     save_roi(2)
+                    root.update()
+                    assert frame.batch_roi_notebook.select() == tabs[1]
                     frame.batch_roi_notebook.select(tabs[0])
                     wait_until(lambda: frame._batch_roi_selection is None)
                     assert frame.excluded_rois == {'01', '03'}
@@ -136,23 +268,26 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     assert frame.current_roi_idx == 1
                     assert frame.ax_roi_grid._aidas_grid_cells[0]['exclude_tick'].get_visible()
                     assert frame.completed['01'] is first_result
-                    assert any(value != '' for value in frame.roi_table.item('0', 'values')[1:])
+                    assert all(value not in ('', 'N/A') for value in frame.roi_table.item('0', 'values')[1:])
                     tick_roi(0)
                     assert frame.excluded_rois == {'01', '03'}
                     assert frame.build_stacks_button.cget('text') == 'Build Stack (2/2 ready to build)'
+                    assert frame.build_stacks_button.cget('state') == 'normal'
+                    assert frame._build_stack_tooltip.text == 'Build output stacks for every ready file.'
 
                     # Both real files are written on the worker, including
                     # missing excluded results in active and inactive tabs.
                     frame.build_stacks_button.invoke()
                     assert frame._stack_building
                     assert not frame._can_change_roi_exclusion()
-                    tick_roi(0, process_events=False)
+                    assert exclusion_button.cget('state') == 'disabled'
+                    click_table_cell(0, process_events=False)
                     assert frame.excluded_rois == {'01', '03'}
-                    assert frame.next_image_button.cget('state') == 'disabled'
                     wait_until(lambda: not frame._stack_building)
                     assert all(state['complete'] for state in frame.batch_roi_tab_states.values())
                     assert frame._active_batch_roi_tab == tabs[0]
                     assert not frame._can_change_roi_exclusion()
+                    assert exclusion_button.cget('state') == 'disabled'
                     tick_roi(0)
                     assert frame.excluded_rois == {'01', '03'}
                     assert worker_threads and all(thread != owner for thread in worker_threads)

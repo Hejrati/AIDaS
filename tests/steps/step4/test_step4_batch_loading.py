@@ -58,8 +58,8 @@ class Step4BatchLoadingTests(unittest.TestCase):
                 with mock.patch.object(module, 'load_oct_volume', side_effect=load), \
                      mock.patch.object(frame, '_compute_auto_detection_run', side_effect=detect), \
                      mock.patch.object(frame, '_warm_auto_detection_tools'), \
-                     mock.patch.object(frame, '_open_profile_zoom', side_effect=lambda index, *, navigation_indices:
-                         opened.append((frame._active_batch_roi_tab, index, navigation_indices))):
+                     mock.patch.object(frame, '_open_profile_zoom', side_effect=lambda index:
+                         opened.append((frame._active_batch_roi_tab, index))):
                     paths = [Path(f'file-{i}/_flat_LIGHT.hdr') for i in range(3)]
                     frame._open_batch_roi_tabs(paths, show_progress=True)
                     wait_until(entered.is_set)
@@ -77,11 +77,11 @@ class Step4BatchLoadingTests(unittest.TestCase):
                     assert state['current_roi_idx'] == 4
                     assert state['profile_clicks'] == [79]
                     assert state['_prepared_load'][0] == 'loaded'
-                    assert opened == [(keys[0], 2, [2])], opened
+                    assert opened == [(keys[0], 0)], opened
                     for key in keys:
                         frame.batch_roi_notebook.select(key)
                         wait_until(lambda: frame._batch_roi_selection is None)
-                    assert opened == [(key, 2, [2]) for key in keys], opened
+                    assert opened == [(key, 0) for key in keys], opened
                     frame.batch_roi_notebook.select(keys[0])
                     wait_until(lambda: frame._batch_roi_selection is None)
                     assert len(opened) == len(keys), 'Revisiting a file reopened its review'

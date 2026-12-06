@@ -269,10 +269,11 @@ def action_button(
     *,
     tooltip=None,
     icon_size=ACTION_ICON_SIZE,
+    icon_tint=None,
     variant=None,
     **button_options,
 ):
-    """Create a themed, rounded action with the app's standard icon and state."""
+    """Create a themed, rounded action with optional standard icon and state."""
     # A local import avoids the component module's use of shared icon helpers.
     from aidas.ui.components import AppButton
 
@@ -285,7 +286,9 @@ def action_button(
             "Accent.TButton": "primary",
             "AIDaS.DangerAction.TButton": "danger",
         }.get(legacy_style, "secondary")
-    if action in {"cancel", "close"}:
+    if action is None:
+        options.setdefault("width", 88)
+    elif action in {"cancel", "close"}:
         variant = "danger"
         options.pop("image", None)
         options.pop("compound", None)
@@ -296,7 +299,10 @@ def action_button(
             filename = ACTION_ICON_FILES[action]
         except KeyError as exc:
             raise ValueError(f"Unknown UI action icon: {action}") from exc
-        options.setdefault("image", load_ctk_image(owner, filename, size=icon_size))
+        if "image" not in options:
+            options["image"] = load_ctk_image(owner, filename, size=icon_size, tint=icon_tint)
+            if icon_tint is not None:
+                options.setdefault("preserve_icon_colors", True)
         options.setdefault("compound", "left")
         font = options.setdefault("font", ctk.CTkFont(
             family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size,

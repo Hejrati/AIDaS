@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -28,6 +29,11 @@ def _bell_profile() -> np.ndarray:
     bell = (samples >= 76) & (samples <= 100)
     profile[bell] = 25.0 - 0.12 * (samples[bell] - 88.0) ** 2
     return profile
+
+
+def _late_end_profile(valley: int) -> np.ndarray:
+    samples = np.arange(1, 151, dtype=np.float64)
+    return np.interp(samples, [1, 72, 80, 97, valley, 135, 150], [8, 8.5, 7.5, 16.2, 13.7, 18, 18])
 
 
 def _detection(start: int, end: int, *, accepted: bool = True) -> ProfileBoundaryDetection:
@@ -76,6 +82,79 @@ class Step4AutomaticBoundaryDetectionTests(unittest.TestCase):
         self.assertFalse(result.accepted)
         self.assertEqual(result.confidence, 0.0)
         self.assertIn("no valid", result.reason)
+
+    def test_auto_run_clears_narrow_or_peakless_proposals_but_keeps_wider_suggestions(self):
+        rois = [ISezROI(f"{index:02d}", 1, 2) for index in range(1, 6)]
+        detections = [
+            _detection(80, 87),
+            _detection(80, 96),
+            replace(_detection(80, 100, accepted=False), peak=100),
+            _detection(78, 100, accepted=False),
+            _detection(78, 100),
+        ]
+        saved = SimpleNamespace(start=78, end=100)
+        with (
+            mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", return_value=_bell_profile()),
+            mock.patch("aidas.steps.step4_analyze_isez.detect_profile_boundaries", side_effect=detections),
+            mock.patch("aidas.steps.step4_analyze_isez.apply_profile_detection_consistency", side_effect=lambda values, **_: values),
+            mock.patch("aidas.steps.step4_analyze_isez._extended_end_suggestion", return_value=None) as retry,
+            mock.patch("aidas.steps.step4_analyze_isez.adjust_isez_bounds", side_effect=[
+                (80, 88, 0.0), (88, 93, 0.0), (80, 100, 0.0), (78, 100, 0.0), (78, 100, 0.0),
+            ]),
+            mock.patch("aidas.steps.step4_analyze_isez.analyze_and_save_roi", return_value=saved) as analyze,
+        ):
+            run = Step4Frame._compute_auto_detection_run(object(), rois, set(), STEP4_AUTO_DETECTION_DEFAULTS)
+
+        self.assertEqual(run.removed_clicks, {"01", "02", "03"})
+        self.assertIn("7 samples apart", run.reviews["01"])
+        self.assertIn("5 samples apart", run.reviews["02"])
+        self.assertIn("No reliable peak", run.reviews["03"])
+        self.assertIs(run.reviews["04"], detections[3])
+        self.assertEqual(run.roi_clicks, {"04": [78.0, 100.0], "05": [78.0, 100.0]})
+        self.assertEqual(run.completed, {"05": saved})
+        analyze.assert_called_once()
+        self.assertEqual(retry.call_count, 3)
+
+    def test_extended_end_requires_a_real_minimum_and_leaves_it_for_confirmation(self):
+        roi = ISezROI("01", 1, 2)
+        valid = _late_end_profile(117)
+        missing_context = valid.copy()
+        missing_context[116] = np.nan
+        for label, profile, found in (
+            ("actual valley", valid, True),
+            ("still falling at the limit", _late_end_profile(119), False),
+            ("image edge", valid[:116], False),
+            ("nonfinite context", missing_context, False),
+            ("monotonic profile", np.linspace(1, 20, 150), False),
+        ):
+            with self.subTest(label=label), mock.patch(
+                "aidas.steps.step4_analyze_isez.intensity_profile", return_value=profile,
+            ):
+                run = Step4Frame._compute_auto_detection_run(object(), [roi], set(), STEP4_AUTO_DETECTION_DEFAULTS)
+
+                self.assertEqual(run.completed, {})
+                self.assertEqual(run.roi_clicks, {})
+                self.assertEqual(run.removed_clicks, {"01"})
+                review = run.reviews["01"]
+                if found:
+                    self.assertTrue(review.extended_end_search)
+                    self.assertFalse(review.accepted)
+                    self.assertEqual((review.start, review.peak, review.end), (79, 98, 116))
+                else:
+                    self.assertIsInstance(review, str)
+
+    def test_extended_end_checks_the_unchanged_consensus(self):
+        rois = [ISezROI(f"{index:02d}", 1, 2) for index in range(1, 5)]
+        with mock.patch(
+            "aidas.steps.step4_analyze_isez.intensity_profile",
+            side_effect=[_late_end_profile(117)] + [_bell_profile()] * 3,
+        ):
+            run = Step4Frame._compute_auto_detection_run(object(), rois, set(), STEP4_AUTO_DETECTION_DEFAULTS)
+
+        self.assertIsInstance(run.reviews["01"], str)
+        self.assertNotIn("01", run.roi_clicks)
+        self.assertEqual(set(run.completed), {"02", "03", "04"})
+        self.assertTrue(all((roi.start, roi.end) == (76, 100) for roi in run.completed.values()))
 
     def test_cross_roi_consistency_rejects_a_boundary_outlier(self):
         detections = [

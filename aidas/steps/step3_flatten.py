@@ -1504,6 +1504,19 @@ class RBatchSelectionTable(BatchSelectionMixin, ttk.Frame):
             callback(len(self.selected_rows()))
 
 
+def _ask_flatten_folder(parent, preferences, *, title, preferred_dir=None, fallback_dir=None):
+    """Remember confirmed Step 3 search roots without changing processing paths."""
+    last_folder = preferences.get("step3_last_flatten_folder") if preferences is not None else None
+    initial_dir = next((
+        str(folder) for folder in (preferred_dir, last_folder, fallback_dir)
+        if isinstance(folder, (str, Path)) and folder and os.path.isdir(folder)
+    ), None)
+    folder = filedialog.askdirectory(parent=parent, title=title, initialdir=initial_dir)
+    if folder and preferences is not None and folder != last_folder:
+        preferences.set("step3_last_flatten_folder", folder)
+    return folder
+
+
 class RBatchSelectionPanel(BatchFolderScanMixin, ttk.Frame):
     """Embedded panel for selecting subfolders to run through the Step 3 R script."""
 
@@ -1671,8 +1684,9 @@ class RBatchSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         self.empty_notice.pack(fill="both", expand=True)
 
     def _select_another_folder(self):
-        folder = filedialog.askdirectory(
-            parent=self, title="Choose a folder for flattening", initialdir=str(self.root_dir),
+        folder = _ask_flatten_folder(
+            self, getattr(self.step_frame, "preferences", None),
+            title="Choose a folder for flattening", preferred_dir=self.root_dir,
         )
         if not folder:
             return
@@ -3950,10 +3964,10 @@ class Step3Frame(SidebarStepFrame):
     def _open_r_batch_scanner(self):
         if self._busy:
             return
-        initial_dir = self._pending_input_folder or self.current_sdb_dir
-        root_dir = filedialog.askdirectory(
+        root_dir = _ask_flatten_folder(
+            self, self.preferences,
             title="Choose a parent folder for flattening",
-            initialdir=initial_dir or None,
+            preferred_dir=self._pending_input_folder, fallback_dir=self.current_sdb_dir,
         )
         if not root_dir:
             return

@@ -9,12 +9,62 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from aidas.core.config import Config
 from aidas.steps.step3_flatten import RBatchSelectionPanel, RSetupWizard, Step3Frame
 from aidas.utils.filesystem import DirectoryScanLimitExceeded
 from aidas.utils.worker_polling import WorkerCompletionGuard
 
 
 class Step3ScanLifecycleTests(unittest.TestCase):
+    def test_folder_picker_persists_each_selection_across_restarts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "first search"
+            second = root / "second search"
+            first.mkdir()
+            second.mkdir()
+            config_dir = root / "config"
+            with (mock.patch.object(Config, "CONFIG_DIR", config_dir),
+                  mock.patch.object(Config, "CONFIG_FILE", config_dir / "preferences.json"),
+                  mock.patch("aidas.steps.step3_flatten.filedialog.askdirectory") as picker):
+                frame = Step3Frame.__new__(Step3Frame)
+                frame.preferences = Config()
+                frame._busy = False
+                frame._pending_input_folder = None
+                frame.current_sdb_dir = str(root)
+                frame._show_r_batch_scanner = mock.Mock()
+                picker.return_value = str(first)
+                frame._open_r_batch_scanner()
+                self.assertEqual(picker.call_args.kwargs["initialdir"], str(root))
+                frame._show_r_batch_scanner.assert_called_once_with(str(first))
+
+                frame.preferences = Config()
+                picker.return_value = str(second)
+                frame._open_r_batch_scanner()
+                self.assertEqual(picker.call_args.kwargs["initialdir"], str(first))
+
+                frame.preferences = Config()
+                picker.return_value = ""
+                frame._show_r_batch_scanner.reset_mock()
+                frame._open_r_batch_scanner()
+                self.assertEqual(picker.call_args.kwargs["initialdir"], str(second))
+                self.assertEqual(Config().get("step3_last_flatten_folder"), str(second))
+                frame._show_r_batch_scanner.assert_not_called()
+
+    def test_folder_picker_falls_back_when_remembered_directory_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            frame = Step3Frame.__new__(Step3Frame)
+            frame.preferences = mock.Mock()
+            frame.preferences.get.return_value = str(root / "missing")
+            frame._busy = False
+            frame._pending_input_folder = None
+            frame.current_sdb_dir = str(root)
+            with mock.patch("aidas.steps.step3_flatten.filedialog.askdirectory", return_value="") as picker:
+                frame._open_r_batch_scanner()
+            self.assertEqual(picker.call_args.kwargs["initialdir"], str(root))
+            frame.preferences.set.assert_not_called()
+
     def _panel(self, *, alive=False):
         panel = RBatchSelectionPanel.__new__(RBatchSelectionPanel)
         panel.root_dir = Path("selected-folder")

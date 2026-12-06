@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import customtkinter as ctk
 
+from aidas.core.config import Config
 from aidas.steps.step3_flatten import RBatchSelectionPanel, Step3Frame
 
 
@@ -123,9 +124,15 @@ class Step3CompletedFolderPromptTests(unittest.TestCase):
             scan.assert_not_called()
         self.assertIs(panel.empty_notice, notice)
         selected = self._files("new-selection", processed=False)
-        with patch("aidas.steps.step3_flatten.filedialog.askdirectory", return_value=str(selected)), patch.object(panel, "_start_scan") as scan:
+        config_dir = self.folder / "config"
+        with (patch.object(Config, "CONFIG_DIR", config_dir),
+              patch.object(Config, "CONFIG_FILE", config_dir / "preferences.json"),
+              patch("aidas.steps.step3_flatten.filedialog.askdirectory", return_value=str(selected)),
+              patch.object(panel, "_start_scan") as scan):
+            self.step.preferences = Config()
             notice.select_folder_button.invoke()
             scan.assert_called_once_with()
+            self.assertEqual(Config().get("step3_last_flatten_folder"), str(selected))
         self.assertEqual(panel.root_dir, selected)
         self.assertIsNone(panel.input_folders)
         panel._scan_worker()

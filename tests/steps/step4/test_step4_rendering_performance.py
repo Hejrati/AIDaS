@@ -52,6 +52,35 @@ def plot_frame():
 
 
 class Step4RenderingPerformanceTests(unittest.TestCase):
+    def test_lower_profile_draws_provisional_boundaries_until_the_user_edits(self):
+        frame = plot_frame()
+        frame.current_roi_idx = 0
+        suffix = frame.rois[0].suffix
+        del frame.roi_clicks[suffix]
+        del frame.completed[suffix]
+        frame.auto_detection_reviews[suffix] = module.ProfileBoundaryDetection(
+            start=80, peak=97, end=115, confidence=0.98, accepted=False, prominence=5.0,
+            quadratic_r2=0.92, reason="Confirm the wider End suggestion.", extended_end_search=True,
+        )
+
+        frame._render_current_roi()
+
+        _, _, start, end = frame.ax_profile._aidas_profile_artists
+        self.assertEqual((start.get_xdata()[0], end.get_xdata()[0]), (80, 115))
+        self.assertTrue(start.get_visible() and end.get_visible())
+        self.assertEqual(frame.profile_clicks, [])
+        self.assertNotIn(suffix, frame.roi_clicks)
+        self.assertNotIn(suffix, frame.completed)
+
+        frame.profile_clicks = [82.0, 114.0]
+        frame._render_current_roi()
+        self.assertEqual((start.get_xdata()[0], end.get_xdata()[0]), (82, 114))
+
+        frame.current_roi_idx = 20
+        frame.profile_clicks = []
+        frame._render_current_roi()
+        self.assertFalse(start.get_visible() or end.get_visible())
+
     def test_auto_detection_prepares_exact_metrics_on_worker_before_tab_visit(self):
         frame = plot_frame()
         roi = frame.rois[0]
@@ -83,7 +112,7 @@ class Step4RenderingPerformanceTests(unittest.TestCase):
         result = run.completed[roi.suffix]
         with module.make_isez_plot_image(result) as image:
             measurements = measure(image)
-        expected = tuple(f"{measurements[name]:.3f}" for name in module.RESULTS_HEADERS[1:])
+        expected = tuple(f"{measurements[name]:.2f}" for name in module.RESULTS_HEADERS[1:])
         frame.completed = run.completed
         with patch.object(module, "imagej_shape_measurements_from_frame", side_effect=AssertionError("Remeasured on tab visit")):
             self.assertEqual(frame._roi_metric_values(roi), expected)

@@ -66,6 +66,8 @@ class Step4TabSwitchingTests(unittest.TestCase):
         frame._active_batch_roi_tab = "previous"
         frame._batch_roi_selection_after_id = "queued"
         frame._leave_batch_roi_tab = mock.Mock()
+        frame.rois = [ISezROI("01", 1, 2)]
+        frame.excluded_rois = set()
         frame._set_batch_folder_label = mock.Mock()
         frame.status_var = mock.Mock()
         frame._update_confirm_button_state = mock.Mock()
@@ -79,8 +81,9 @@ class Step4TabSwitchingTests(unittest.TestCase):
         frame.status_var.set.assert_not_called()
         frame._update_confirm_button_state.assert_not_called()
         frame._move_roi(1)
-        frame._clear_clicks()
+        frame._toggle_roi_exclusion(0)
         frame._auto_detect_all_rois()
+        self.assertEqual(frame.excluded_rois, set())
         frame._close_profile_zoom.assert_not_called()
 
     def test_unchanged_roi_rows_skip_table_reads_and_mutations(self):
@@ -90,18 +93,26 @@ class Step4TabSwitchingTests(unittest.TestCase):
         frame.roi_table = mock.Mock()
         frame.roi_table.get_children.return_value = ("0",)
         frame.roi_table.selection.return_value = ("0",)
+        frame._roi_checkbox_images = {
+            "checked": mock.sentinel.checked,
+            "unchecked": mock.sentinel.unchecked,
+        }
         frame._roi_needs_review = mock.Mock(return_value=False)
         frame._roi_metric_values = mock.Mock(return_value=("",))
         frame._update_build_stack_button_state = mock.Mock()
 
         frame._refresh_roi_list()
-        frame.roi_table.item.assert_called_once_with("0", values=("01", ""))
+        frame.roi_table.item.assert_called_once_with("0", image=mock.sentinel.checked, values=("01", ""), tags=())
         frame.roi_table.item.reset_mock()
         frame._refresh_roi_list()
 
         frame.roi_table.item.assert_not_called()
         frame.roi_table.selection_set.assert_not_called()
         frame.roi_table.focus.assert_not_called()
+
+        frame.excluded_rois = {"01"}
+        frame._refresh_roi_list()
+        frame.roi_table.item.assert_called_once_with("0", image=mock.sentinel.unchecked, values=("01", ""), tags=())
 
     def test_cached_tab_reuses_rendered_canvas_when_theme_is_unchanged(self):
         frame = Step4Frame.__new__(Step4Frame)

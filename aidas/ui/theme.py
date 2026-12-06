@@ -55,6 +55,12 @@ ColorPair: TypeAlias = tuple[str, str] | list[str]
 APPEARANCE_MODES = ("System", "Light", "Dark")
 INTERFACE_MODES = ("Modern", "Classic")
 
+_SUCCESS_BUTTON_COLORS = {
+    "success_button": ("#157A43", "#157A43"),
+    "success_hover": ("#106534", "#106534"),
+    "on_success_button": ("#FFFFFF", "#FFFFFF"),
+}
+
 
 MODERN_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
     {
@@ -100,9 +106,7 @@ MODERN_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "version_badge_text": ("#0B67A3", "#65B8EC"),
         "on_primary": ("#FFFFFF", "#07131C"),
         "success": ("#157A43", "#4FD18B"),
-        "success_button": ("#157A43", "#157A43"),
-        "success_hover": ("#106534", "#106534"),
-        "on_success_button": ("#FFFFFF", "#FFFFFF"),
+        **_SUCCESS_BUTTON_COLORS,
         "success_soft": ("#E3F5EA", "#173B2A"),
         "warning": ("#A35A00", "#F2B84B"),
         "warning_hover": ("#854900", "#FFD076"),
@@ -165,9 +169,7 @@ CLASSIC_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "version_badge_text": ("#0B5F9E", "#0B5F9E"),
         "on_primary": ("#FFFFFF", "#FFFFFF"),
         "success": ("#1F6B35", "#1F6B35"),
-        "success_button": ("#1F6B35", "#1F6B35"),
-        "success_hover": ("#18562A", "#18562A"),
-        "on_success_button": ("#FFFFFF", "#FFFFFF"),
+        **_SUCCESS_BUTTON_COLORS,
         "success_soft": ("#DFF3E4", "#DFF3E4"),
         "warning": ("#8A5200", "#8A5200"),
         "warning_hover": ("#6E4200", "#6E4200"),
@@ -510,6 +512,16 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         background=[("selected", color("primary"))],
         foreground=[("selected", color("on_primary"))],
     )
+    style.layout("Step4ROI.Treeview.Item", [
+        ("Treeitem.padding", {"sticky": "nswe", "children": [
+            ("Treeitem.image", {"sticky": ""}),
+        ]}),
+    ])
+    style.map(
+        "Review.Step4ROI.Treeview",
+        background=[("selected", color("warning"))],
+        foreground=[("selected", color("warning_soft"))],
+    )
     style.configure(
         "Treeview.Heading",
         background=color("surface_subtle"),
@@ -757,6 +769,8 @@ def refresh_native_widgets(root: tk.Misc) -> None:
                     borderwidth=0,
                 )
             elif isinstance(widget, ttk.Treeview):
+                if widget.cget("style") in ("Step4ROI.Treeview", "Review.Step4ROI.Treeview"):
+                    widget.tag_configure("roi_review", background=COLORS.warning_soft, foreground=COLORS.warning)
                 widget.tag_configure("locked", foreground=muted)
                 widget.tag_configure("installed", foreground=COLORS.success)
                 widget.tag_configure("missing", foreground=COLORS.danger)

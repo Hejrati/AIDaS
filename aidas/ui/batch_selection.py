@@ -4,6 +4,7 @@ import queue
 import threading
 import tkinter as tk
 
+from aidas.ui.theme import COLORS
 from aidas.utils.worker_polling import WorkerCompletionGuard
 
 
@@ -63,31 +64,44 @@ class BatchFolderScanMixin:
             self.after_cancel(pending)
 
 
+def make_table_checkbox_images(master, *, locked_check=False):
+    """Create the themed checkbox images for image-backed table rows."""
+    images = {
+        state: tk.PhotoImage(master=master, width=16, height=16)
+        for state in ("checked", "unchecked", "mixed", "locked")
+    }
+
+    def draw_check(image, color):
+        for x, y in ((4, 8), (5, 9), (6, 10), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5)):
+            image.put(color, to=(x, y, x + 1, y + 2))
+
+    def repaint():
+        outline = COLORS.muted_text
+        fill = COLORS.surface_elevated
+        for state, image in images.items():
+            image.put(outline, to=(2, 2, 14, 14))
+            image.put(COLORS.surface_subtle if state == "locked" else fill, to=(3, 3, 13, 13))
+
+        draw_check(images["checked"], COLORS.link)
+        images["mixed"].put(COLORS.link, to=(5, 7, 11, 9))
+        locked = images["locked"]
+        locked_mark = COLORS.disabled_text
+        if locked_check:
+            draw_check(locked, locked_mark)
+        else:
+            locked.put(locked_mark, to=(5, 7, 11, 9))
+
+    # Update attached row and heading images without replacing table items.
+    master._apply_aidas_theme = repaint
+    repaint()
+    return images
+
+
 class BatchSelectionMixin:
     """Use each table's row values, images, and selection callback unchanged."""
 
     def _make_checkbox_images(self, *, locked_check=False):
-        images = {
-            state: tk.PhotoImage(master=self, width=16, height=16)
-            for state in ("checked", "unchecked", "locked")
-        }
-        for image in images.values():
-            image.put("#ffffff", to=(0, 0, 16, 16))
-            for border in ((2, 2, 14, 3), (2, 13, 14, 14), (2, 2, 3, 14), (13, 2, 14, 14)):
-                image.put("#6b7280", to=border)
-
-        def draw_check(image, color):
-            for x, y in ((4, 8), (5, 9), (6, 10), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5)):
-                image.put(color, to=(x, y, x + 1, y + 2))
-
-        draw_check(images["checked"], "#111827")
-        locked = images["locked"]
-        locked.put("#e5e7eb", to=(3, 3, 13, 13))
-        if locked_check:
-            draw_check(locked, "#9ca3af")
-        else:
-            locked.put("#9ca3af", to=(5, 7, 11, 9))
-        return images
+        return make_table_checkbox_images(self, locked_check=locked_check)
 
     def _replace_rows(self, rows):
         # Include detached rows when removing entries from the previous scan.

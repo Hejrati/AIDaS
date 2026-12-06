@@ -139,9 +139,9 @@ class TutorialContentTests(unittest.TestCase):
             "ROI 21",
             "opens automatically",
             "Double-click a tile marked Needs review",
-            "choose Review in the Build Stack prompt",
-            "Confirm and review next",
-            "Confirm and finish review",
+            "Confirm or exclude every plot marked for review to enable Build Stack",
+            "Confirm and Next",
+            "Confirm and Close",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, text)

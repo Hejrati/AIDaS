@@ -64,7 +64,7 @@ from aidas.services.step4_results import (
     has_step4_measurements,
     write_step4_measurement_workbook,
 )
-from aidas.ui.batch_selection import BatchSelectionMixin
+from aidas.ui.batch_selection import BatchSelectionMixin, make_table_checkbox_images
 from aidas.ui.components import AppButton, AppRunButton
 from aidas.ui.tabs import ClosableTabView
 from aidas.ui.theme import COLOR_PAIRS, COLORS
@@ -111,6 +111,9 @@ AUTO_MIN_QUADRATIC_R2 = STEP4_AUTO_DETECTION_DEFAULTS["step4_auto_min_quadratic_
 AUTO_CONSISTENCY_MIN_TOLERANCE = STEP4_AUTO_DETECTION_DEFAULTS[
     "step4_auto_consistency_tolerance"
 ]
+AUTO_MIN_BOUNDARY_SPAN = 8
+AUTO_END_RETRY_SAMPLES = 6
+AUTO_END_RETRY_MIN_CONFIDENCE = 0.90
 AUTO_MANUAL_ONLY_ROI_INDEX = 20
 
 
@@ -220,6 +223,7 @@ class ProfileBoundaryDetection:
     prominence: float
     quadratic_r2: float
     reason: str
+    extended_end_search: bool = False
 
 
 @dataclass
@@ -576,6 +580,7 @@ def detect_profile_boundaries(
     smoothing_window: int = AUTO_SMOOTH_WINDOW,
     confidence_threshold: float = AUTO_CONFIDENCE_THRESHOLD,
     minimum_quadratic_r2: float = AUTO_MIN_QUADRATIC_R2,
+    require_local_minima: bool = False,
 ) -> ProfileBoundaryDetection:
     """Detect a bell-shaped peak bounded by two minima in constrained ranges.
 
@@ -639,7 +644,9 @@ def detect_profile_boundaries(
 
     for start, start_is_local in start_candidates:
         for end, end_is_local in end_candidates:
-            if end - start < 5:
+            if end - start < 5 or (require_local_minima and not (
+                start_is_local and end_is_local and 1 < start < end < values.size
+            )):
                 continue
             segment = smoothed[start - 1:end]
             peak = start + int(np.argmax(segment))
@@ -742,14 +749,16 @@ def apply_profile_detection_consistency(
     detections: list[ProfileBoundaryDetection],
     *,
     minimum_tolerance: float = AUTO_CONSISTENCY_MIN_TOLERANCE,
+    reference: list[ProfileBoundaryDetection] | None = None,
 ) -> list[ProfileBoundaryDetection]:
     """Reject boundary outliers using robust agreement and sample tolerance."""
 
-    if len(detections) < 3:
-        return list(detections)
-    reference = [item for item in detections if item.accepted]
+    if reference is None:
+        reference = [item for item in detections if item.accepted]
+        if len(reference) < 3:
+            reference = detections
     if len(reference) < 3:
-        reference = list(detections)
+        return list(detections)
     starts = np.asarray([item.start for item in reference], dtype=np.float64)
     ends = np.asarray([item.end for item in reference], dtype=np.float64)
     median_start = float(np.median(starts))
@@ -962,6 +971,53 @@ def adjust_isez_bounds(
             break
 
     return s, e, slop
+
+
+def _auto_boundary_rejection(
+    profile: np.ndarray, detection: ProfileBoundaryDetection, *, require_adjusted_peak: bool = False,
+) -> str | None:
+    """Discard automatic suggestions that cannot produce a usable selection."""
+    adjusted_start, adjusted_end, _ = adjust_isez_bounds(
+        profile, detection.start, detection.end, right_click_x=detection.end,
+    )
+    span = min(detection.end - detection.start, adjusted_end - adjusted_start)
+    if span < AUTO_MIN_BOUNDARY_SPAN:
+        return f"Automatic boundaries are too close ({span} samples apart). Select Start and End manually."
+    if detection.confidence <= 0 or not detection.start + 2 <= detection.peak <= detection.end - 2:
+        return "No reliable peak was found between the automatic boundaries. Select Start and End manually."
+    if require_adjusted_peak and not adjusted_start + 2 <= detection.peak <= adjusted_end - 2:
+        return "The adjusted selection does not contain the detected peak."
+    return None
+
+
+def _extended_end_suggestion(
+    profile: np.ndarray, *, start_range: tuple[int, int], end_range: tuple[int, int],
+    smoothing_window: int, confidence_threshold: float, minimum_quadratic_r2: float,
+    reference: list[ProfileBoundaryDetection], minimum_tolerance: float,
+) -> ProfileBoundaryDetection | None:
+    """Look for a nearby right-side minimum for review without changing accepted ROIs."""
+    nominal_end = end_range[1]
+    last = min(nominal_end + AUTO_END_RETRY_SAMPLES, profile.size - 1)
+    if last <= nominal_end:
+        return None
+    candidate = detect_profile_boundaries(
+        profile, start_range=start_range, end_range=(nominal_end + 1, last),
+        smoothing_window=smoothing_window,
+        confidence_threshold=max(confidence_threshold, AUTO_END_RETRY_MIN_CONFIDENCE),
+        minimum_quadratic_r2=minimum_quadratic_r2, require_local_minima=True,
+    )
+    if (
+        not candidate.accepted or candidate.peak > nominal_end
+        or not np.isfinite(profile[candidate.start - 2:candidate.end + 1]).all()
+        or _auto_boundary_rejection(profile, candidate, require_adjusted_peak=True) is not None
+    ):
+        return None
+    checked, = apply_profile_detection_consistency(
+        [candidate], minimum_tolerance=minimum_tolerance, reference=reference,
+    )
+    if not checked.accepted:
+        return None
+    return replace(checked, accepted=False, extended_end_search=True, reason="Confirm the wider End suggestion.")
 
 
 def rotated_rescaled_isez(profile: np.ndarray, start: int, end: int) -> dict[str, np.ndarray | float | int]:
@@ -1782,7 +1838,7 @@ class Step4BatchROISelectionPanel(ttk.Frame):
 
 
 class Step4ProfileZoomDialog(ctk.CTkToplevel):
-    """Focused profile editor opened from a completed ROI preview cell."""
+    """Focused profile editor for browsing and reviewing an OCT image's ROIs."""
 
     CROSSHAIR_COLOR = "#7c3aed"
     CONTEXT_SAMPLES = 20
@@ -1810,7 +1866,10 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         foveola_after_index: int | None = None,
         requires_confirmation: bool = False,
         review_required: bool = False,
-        review_has_more: bool = False,
+        excluded: bool = False,
+        can_change_exclusion: bool = False,
+        read_only: bool = False,
+        on_set_excluded=None,
     ):
         super().__init__(owner)
         self.withdraw()
@@ -1828,10 +1887,12 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._on_close_callback = on_close
         self._on_navigate_callback = on_navigate
         self._on_foveola_callback = on_foveola
+        self._on_set_excluded_callback = on_set_excluded
         self._requires_confirmation = bool(requires_confirmation or review_required)
         self._review_required = review_required
-        self._review_has_more = review_has_more
-        self.review_confirmed = False
+        self._excluded = excluded
+        self._can_change_exclusion = can_change_exclusion
+        self._read_only = read_only
         self._foveola_after_index = foveola_after_index
         self._navigation_indices = sorted(set(navigation_indices or [self.roi_index]))
         self._profile_drafts = {}
@@ -1901,7 +1962,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         )
         self.plot_number_label.pack(side="left", padx=12)
         self.next_plot_button = AppButton(
-            navigation, text="Next", width=112, variant="success",
+            navigation, text="Next", width=112, variant="primary",
             raised=True,
             image=load_ctk_image(self, "flat-color-icons--right.png", size=20),
             compound="left", anchor="center",
@@ -1909,6 +1970,12 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             command=lambda: self._navigate_profile(1),
         )
         self.next_plot_button.pack(side="left")
+        self.exclusion_button = action_button(
+            footer, self, "Include" if excluded else "Exclude", self._toggle_exclusion, None,
+            width=104, bg_color=COLOR_PAIRS["surface_elevated"],
+            tooltip="Include or exclude this ROI from Excel. Its measurements are kept.",
+        )
+        self.exclusion_button.pack(side="left")
         actions = ttk.Frame(footer, style="ProfileZoom.TFrame")
         actions.pack(side="right")
         self.cancel_button = AppButton(
@@ -2009,7 +2076,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         previous = any(index < self.roi_index for index in indices)
         following = any(index > self.roi_index for index in indices)
         review_required = self.__dict__.get("_review_required", False)
-        enabled = not review_required and not self._actions_busy and self._on_navigate_callback is not None
+        enabled = not self._actions_busy and self._on_navigate_callback is not None
         self.previous_plot_button.state(["!disabled"] if enabled and previous else ["disabled"])
         self.next_plot_button.state(["!disabled"] if enabled and following else ["disabled"])
         self.plot_number_label.configure(text=f"ROI {self._roi_suffix}")
@@ -2039,8 +2106,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         callback()
 
     def _navigate_profile(self, direction: int) -> None:
-        if (self._closing or self._actions_busy or self._on_navigate_callback is None
-                or self.__dict__.get("_review_required", False)):
+        if self._closing or self._actions_busy or self._on_navigate_callback is None:
             return
         candidates = [index for index in self._navigation_indices
                       if (index - self.roi_index) * direction > 0]
@@ -2065,6 +2131,12 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self._release_navigation_feedback(token)
             if not self._closing:
                 self._update_action_states()
+
+    def _can_confirm_and_advance(self) -> bool:
+        return (
+            self._on_navigate_callback is not None
+            and self.roi_index + 1 in self._navigation_indices
+        )
 
     def _release_navigation_feedback(self, token=None) -> None:
         if token is not None and token is not self.__dict__.get("_navigation_feedback_token"):
@@ -2117,7 +2189,8 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
     def _load_profile(
         self, *, roi_index, roi_suffix, profile, start, end,
         saved_bounds=None, adjust_bounds=True, saved_adjust_bounds=None,
-        requires_confirmation=False, review_required=False, review_has_more=False,
+        requires_confirmation=False, review_required=False,
+        excluded=False, can_change_exclusion=False, read_only=False,
     ) -> None:
         """Replace the displayed ROI while retaining unapplied edits for browsing."""
         self._profile_drafts[self.roi_index] = {
@@ -2136,7 +2209,9 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._set_profile_selection(start, end, saved_bounds, adjust_bounds, saved_adjust_bounds)
         self._requires_confirmation = bool(requires_confirmation or review_required)
         self._review_required = review_required
-        self._review_has_more = review_has_more
+        self._excluded = excluded
+        self._can_change_exclusion = can_change_exclusion
+        self._read_only = read_only
         draft = self._profile_drafts.get(self.roi_index)
         if draft is not None:
             self._start, self._end = draft["bounds"]
@@ -2145,7 +2220,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self._adjust_bounds = draft["adjust_bounds"]
             self._applied_adjust_bounds = draft["applied_adjust_bounds"]
             self._saved_adjust_bounds = draft["saved_adjust_bounds"]
-            self._requires_confirmation = draft["requires_confirmation"]
+            self._requires_confirmation = draft["requires_confirmation"] or review_required
             self._pending_boundary_samples = draft["pending_boundary_samples"]
         self._drag_boundary = self._drag_view = self._context_window = None
         self.canvas.get_tk_widget().configure(cursor="")
@@ -2181,8 +2256,13 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
 
     def _update_review_controls(self) -> None:
         samples = self._pending_boundary_samples
-        navigation = self.plot_number_label.master
-        if self._review_required:
+        if self._excluded:
+            instructions = "Excluded from Excel."
+            if self._can_change_exclusion:
+                instructions += " Include this ROI to edit its boundaries."
+        elif self._read_only:
+            instructions = "This plot was omitted from the saved stack."
+        elif self._review_required:
             if samples is None:
                 instructions = (
                     "Needs review. Check the blue Start and red End lines. "
@@ -2192,23 +2272,41 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 instructions = "Needs review. Select the second boundary on the plot, then confirm."
             else:
                 instructions = "Needs review. Select the Start and End points on the plot, then confirm."
-            self.instructions_label.configure(text=instructions, style="ProfileZoom.Review.TLabel")
+        elif samples is not None:
+            instructions = (
+                "Select the second boundary on the plot."
+                if samples else "Select the Start and End points on the plot."
+            )
+        else:
+            instructions = (
+                "Click the exact profile position you want to move the closest boundary, or "
+                "drag the blue Start or red End line."
+            )
+        style = "ProfileZoom.Review.TLabel" if self._review_required and not self._excluded else "ProfileZoom.TLabel"
+        self.instructions_label.configure(text=instructions, style=style)
+        if self._review_required:
             self.save_button.configure(
-                text="Confirm and review next" if self._review_has_more else "Confirm and finish review",
-                width=208,
+                text="Confirm and Next" if self._can_confirm_and_advance() else "Confirm and Close",
+                width=164,
             )
             self.apply_button.pack_forget()
-            navigation.pack_forget()
         else:
-            self.instructions_label.configure(
-                text="Click the exact profile position you want to move the closest boundary, or "
-                     "drag the blue Start or red End line.",
-                style="ProfileZoom.TLabel",
-            )
             self.save_button.configure(text="Save and Exit", width=132)
             if not self.apply_button.winfo_manager():
                 self.apply_button.pack(side="right", padx=(0, 6), before=self.save_button)
-                navigation.pack(pady=(0, 10), before=self.save_button.master)
+        self.exclusion_button.configure(text="Include" if self._excluded else "Exclude")
+
+    def _toggle_exclusion(self) -> None:
+        if self._closing or self._actions_busy or not self._can_change_exclusion:
+            return
+        callback = self._on_set_excluded_callback
+        if callback is None:
+            return
+        self._excluded = callback(self.roi_index, not self._excluded)
+        if not self._closing:
+            self._drag_boundary = self._drag_view = None
+            self._update_review_controls()
+            self._update_action_states()
 
     def _size_and_center_on_active_screen(self) -> None:
         bounds = work_area_bounds(self)
@@ -2398,13 +2496,17 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._plot_data = _profile_selection_plot_data(
             self.profile, self._start, self._end, adjust_bounds=self._adjust_bounds,
         )
-        center = float(self._plot_data["center"])
-        window = getattr(self, "_context_window", None)
-        left, right = window if window is not None else (
-            center - MATLAB_ISEZ_X_HALF_WIDTH, center + MATLAB_ISEZ_X_HALF_WIDTH,
-        )
-        left = min(left, min(self._start, int(self._plot_data["adjusted_start"])) - self.CONTEXT_SAMPLES)
-        right = max(right, max(self._end, int(self._plot_data["adjusted_end"])) + self.CONTEXT_SAMPLES)
+        full_profile = self.__dict__.get("_review_required", False)
+        if full_profile:
+            left, right = 0, self.profile.size + 1
+        else:
+            center = float(self._plot_data["center"])
+            window = getattr(self, "_context_window", None)
+            left, right = window if window is not None else (
+                center - MATLAB_ISEZ_X_HALF_WIDTH, center + MATLAB_ISEZ_X_HALF_WIDTH,
+            )
+            left = min(left, min(self._start, int(self._plot_data["adjusted_start"])) - self.CONTEXT_SAMPLES)
+            right = max(right, max(self._end, int(self._plot_data["adjusted_end"])) + self.CONTEXT_SAMPLES)
         self._context_window = (left, right)
         self._view_left = max(1, math.ceil(left))
         self._view_right = min(self.profile.size, math.floor(right))
@@ -2412,6 +2514,10 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         values = self.profile[self._view_left - 1:self._view_right]
         minimum = float(self._plot_data["min_intensity"])
         denominator = float(self._plot_data["max_intensity"]) - minimum
+        if full_profile and abs(denominator) < np.finfo(np.float64).eps:
+            finite = values[np.isfinite(values)]
+            if finite.size:
+                denominator = float(np.ptp(finite))
         self._context_y = (
             np.zeros_like(values, dtype=np.float64) if abs(denominator) < np.finfo(np.float64).eps
             else ((values - minimum) / denominator) * 100.0
@@ -2439,9 +2545,9 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         selected = np.isfinite(curve_x) & np.isfinite(curve_y)
         if endpoints.size:
             selected &= (curve_x >= np.min(endpoints)) & (curve_x <= np.max(endpoints))
-        # Padding and surrounding samples can grow enormously when a small
-        # selection has little intensity variation. Fit the selected ROI only.
-        ys = np.concatenate((curve_y[selected], self._plot_data["baseline_y"]))
+        # Review needs the surrounding trace. Confirmed plots focus on the selected ROI.
+        visible_y = self._context_y if self.__dict__.get("_review_required", False) else curve_y[selected]
+        ys = np.concatenate((visible_y, self._plot_data["baseline_y"]))
         finite_x, finite_y = xs[np.isfinite(xs)], ys[np.isfinite(ys)]
         if finite_x.size:
             left -= max(0, math.ceil((left - float(np.min(finite_x)) + 1) / MATLAB_ISEZ_X_TICK_STEP)) * MATLAB_ISEZ_X_TICK_STEP
@@ -2603,7 +2709,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self._refresh_measurements()
 
     def _on_press(self, event) -> None:
-        if self._actions_busy or self._closing:
+        if self._actions_busy or self._closing or not self._can_edit_profile():
             return
         if getattr(event, "button", None) != 1:
             return
@@ -2647,7 +2753,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             pass
 
     def _on_release(self, event) -> None:
-        if self._actions_busy or self._closing:
+        if self._actions_busy or self._closing or not self._can_edit_profile():
             return
         boundary = self._drag_boundary
         if boundary is None:
@@ -2676,14 +2782,26 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
     def _can_commit_selection(self) -> bool:
         return (
             not self._actions_busy
+            and self._can_edit_profile()
             and self.__dict__.get("_pending_boundary_samples") is None
             and self._has_pending_changes()
         )
+
+    def _can_edit_profile(self) -> bool:
+        return not (self.__dict__.get("_excluded", False) or self.__dict__.get("_read_only", False))
 
     def _update_action_states(self) -> None:
         state = ["!disabled"] if self._can_commit_selection() else ["disabled"]
         self.save_button.state(state)
         self.apply_button.state(["disabled"] if self.__dict__.get("_review_required", False) else state)
+        exclusion_button = self.__dict__.get("exclusion_button")
+        if exclusion_button is not None:
+            enabled = (
+                self._can_change_exclusion
+                and self._on_set_excluded_callback is not None
+                and not self._actions_busy
+            )
+            exclusion_button.state(["!disabled"] if enabled else ["disabled"])
         if hasattr(self, "previous_plot_button"):
             self._update_navigation()
 
@@ -2708,6 +2826,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
     def _save(self) -> None:
         if not self._can_commit_selection():
             return
+        advance = self.__dict__.get("_review_required", False) and self._can_confirm_and_advance()
         self._actions_busy = True
         self._update_action_states()
         saved = False
@@ -2719,11 +2838,17 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 self._saved_bounds = self._applied_bounds = (self._start, self._end)
                 self._saved_adjust_bounds = self._applied_adjust_bounds = self._adjust_bounds
                 self._requires_confirmation = False
-                self.review_confirmed = self.__dict__.get("_review_required", False)
+                self._review_required = False
         finally:
             self._actions_busy = False
-            self._update_action_states()
-        if saved:
+            if not self._closing:
+                self._update_action_states()
+        if not saved or self._closing:
+            return
+        if advance:
+            self._update_review_controls()
+            self._navigate_profile(1)
+        else:
             self.close()
 
     def close(self) -> None:
@@ -2735,6 +2860,55 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self.destroy()
         finally:
             callback(self)
+
+
+def _choose_step4_action(owner, title, heading, detail, actions, *, default=None):
+    """Show Step 4 choices with explicit action buttons and a safe cancel."""
+    parent = owner.winfo_toplevel()
+    window = tk.Toplevel(owner, background=COLORS.surface)
+    window.withdraw()
+    window.title(title)
+    window.transient(parent)
+    window.resizable(False, False)
+    apply_app_icon_to(window)
+    body = ctk.CTkFrame(window, fg_color="transparent")
+    body.pack(fill="both", expand=True, padx=24, pady=20)
+    ctk.CTkLabel(body, text=heading, font=ctk.CTkFont(size=17, weight="bold")).pack(anchor="w")
+    ctk.CTkLabel(body, text=detail, justify="left", wraplength=370).pack(anchor="w", pady=(6, 18))
+
+    choice = None
+
+    def close(action=None):
+        nonlocal choice
+        choice = action
+        window.destroy()
+
+    buttons = ctk.CTkFrame(body, fg_color="transparent")
+    buttons.pack(anchor="e")
+    for action, label, variant, width in actions:
+        AppButton(
+            buttons, text=label, variant=variant, width=width,
+            command=lambda value=action: close(value),
+        ).pack(side="left", padx=(0, LAYOUT.space_xs))
+    AppButton(buttons, text="Cancel", variant="danger", command=close, width=80).pack(side="left")
+    window.protocol("WM_DELETE_WINDOW", close)
+    window.bind("<Escape>", lambda _event: close())
+    if default is not None:
+        window.bind("<Return>", lambda _event: close(default))
+    if install_dialog_title_bar(window) is None:
+        apply_windows_titlebar_colors(
+            window, background=COLOR_PAIRS["window_chrome"], foreground=COLOR_PAIRS["text"],
+        )
+    window.update_idletasks()
+    bounds = work_area_bounds(parent)
+    x, y = centered_position(bounds, window.winfo_reqwidth(), window.winfo_reqheight())
+    window.geometry(f"{x:+d}{y:+d}")
+    window.deiconify()
+    window.update_idletasks()
+    window.grab_set()
+    window.focus_set()
+    owner.wait_window(window)
+    return choice
 
 
 class Step4Frame(SidebarStepFrame):
@@ -2791,7 +2965,7 @@ class Step4Frame(SidebarStepFrame):
         self._stack_build_events = None
         self._roi_context_generation = 0
         self._auto_save_after_id = None
-        self._foveola_handoff_after_id = None
+        self._roi_review_handoff_after_id = None
         self._auto_detection_after_id = None
         self._stack_build_after_id = None
         self._batch_roi_open_after_id = None
@@ -2874,36 +3048,56 @@ class Step4Frame(SidebarStepFrame):
         self.roi_table = ttk.Treeview(
             list_frame,
             columns=columns,
-            show="headings",
+            show=("tree", "headings"),
             selectmode="browse",
             height=self.ROI_TABLE_VISIBLE_ROWS,
+            style="Step4ROI.Treeview",
         )
+        self._roi_checkbox_images = make_table_checkbox_images(self.roi_table)
+        self.roi_table.tag_configure("roi_review", background=COLORS.warning_soft, foreground=COLORS.warning)
         roi_yscroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.roi_table.yview)
         roi_xscroll = ttk.Scrollbar(list_frame, orient="horizontal", command=self.roi_table.xview)
         self.roi_table.configure(yscrollcommand=roi_yscroll.set, xscrollcommand=roi_xscroll.set)
+        self.roi_table.column("#0", width=32, minwidth=32, stretch=False, anchor="center")
+        self.roi_table.heading(
+            "#0", image=self._roi_checkbox_images["unchecked"], anchor="center",
+            command=self._toggle_all_roi_exclusions,
+        )
+        self._roi_header_checkbox_state = "unchecked"
         self.roi_table.heading("roi", text="ROI")
-        self.roi_table.column("roi", width=44, minwidth=40, stretch=False, anchor="center")
+        self.roi_table.column("roi", width=42, minwidth=38, stretch=False, anchor="center")
         for column in RESULTS_HEADERS[1:]:
             self.roi_table.heading(column, text=column)
-            self.roi_table.column(column, width=70, minwidth=58, stretch=False, anchor="center")
+            width = 62 if column == "Solidity" else 54
+            self.roi_table.column(column, width=width, minwidth=48, stretch=False, anchor="center")
         self.roi_table.grid(row=0, column=0, sticky="nsew")
         roi_yscroll.grid(row=0, column=1, sticky="ns")
         roi_xscroll.grid(row=1, column=0, sticky="ew")
         list_frame.rowconfigure(0, weight=1)
         list_frame.columnconfigure(0, weight=1)
         self.roi_table.bind("<<TreeviewSelect>>", self._on_roi_selected)
+        self.roi_table.bind("<Button-1>", self._on_roi_table_checkbox_click)
+        self.roi_table.bind("<space>", self._on_roi_table_checkbox_key)
 
         nav = ttk.Frame(roi_box)
         nav.pack(fill="x", pady=(LAYOUT.space_xs // 2, 0))
         nav.columnconfigure(0, weight=1, uniform="roi_navigation")
         nav.columnconfigure(1, weight=1, uniform="roi_navigation")
         nav.columnconfigure(2, weight=1, uniform="roi_navigation")
+        navigation_colors = {
+            "fg_color": COLOR_PAIRS["primary_soft"],
+            "hover_color": COLOR_PAIRS["selection"],
+            "border_color": COLOR_PAIRS["primary"],
+        }
         self.previous_roi_button = action_button(
             nav,
             self,
             "Previous",
             lambda: self._move_roi(-1),
             "previous",
+            variant="secondary",
+            icon_tint=COLOR_PAIRS["link"],
+            **navigation_colors,
         )
         self.previous_roi_button.grid(
             row=0,
@@ -2911,15 +3105,23 @@ class Step4Frame(SidebarStepFrame):
             sticky="ew",
             padx=(0, LAYOUT.space_xs // 2),
         )
-        self.clear_button = action_button(
+        self._roi_inclusion_icons = {
+            "Include": load_ctk_image(self, "flat-color-icons--checkmark.png", tint=COLOR_PAIRS["on_primary"]),
+            "Exclude": load_ctk_image(self, "flat-color-icons--cancel.png", tint=COLOR_PAIRS["on_primary"]),
+        }
+        self.roi_exclusion_button = action_button(
             nav,
             self,
-            "Erase",
-            self._clear_clicks,
-            "clear",
-            tooltip="Erase the current ROI selection and saved result so it can be selected again.",
+            "Exclude",
+            lambda: self._toggle_roi_exclusion(self.current_roi_idx),
+            None,
+            tooltip="Include or exclude the selected ROI. Excluded measurements are left blank in Excel.",
+            variant="warning",
+            image=self._roi_inclusion_icons["Exclude"],
+            preserve_icon_colors=True,
+            state="disabled",
         )
-        self.clear_button.grid(
+        self.roi_exclusion_button.grid(
             row=0,
             column=1,
             sticky="ew",
@@ -2931,7 +3133,9 @@ class Step4Frame(SidebarStepFrame):
             "Next",
             lambda: self._move_roi(1),
             "next",
-            variant="success",
+            variant="secondary",
+            icon_tint=COLOR_PAIRS["link"],
+            **navigation_colors,
         )
         self.next_roi_button.grid(
             row=0,
@@ -2954,18 +3158,6 @@ class Step4Frame(SidebarStepFrame):
             pady=(0, LAYOUT.space_sm),
             before=self.sidebar,
         )
-        self.next_image_button = AppButton(
-            self.sidebar_footer,
-            text="Go to next image",
-            variant="success",
-            command=self._go_to_next_image,
-            state="disabled",
-        )
-        HoverToolTip(
-            self.next_image_button,
-            "Open the next unfinished image. ROI selections are kept in their tabs.",
-        )
-        self.next_image_button.pack(fill="x", pady=(0, 4))
         self.auto_detect_button_icon = load_ctk_image(
             self,
             "flat-color-icons--process.png",
@@ -2974,7 +3166,7 @@ class Step4Frame(SidebarStepFrame):
         self.auto_detect_button = AppButton(
             self.sidebar_footer,
             text="Auto-detect ROIs 1-20",
-            variant="primary",
+            variant="success",
             command=self._auto_detect_all_rois,
             state="disabled",
             image=self.auto_detect_button_icon,
@@ -3000,7 +3192,7 @@ class Step4Frame(SidebarStepFrame):
             preserve_icon_colors=True,
             compound="left",
         )
-        HoverToolTip(
+        self._build_stack_tooltip = HoverToolTip(
             self.build_stacks_button,
             "Build output stacks for every ready tab. Each ROI must be confirmed or excluded; "
             "the counter shows tabs ready to build, excluding completed stacks.",
@@ -3221,9 +3413,9 @@ class Step4Frame(SidebarStepFrame):
             ).grid(row=0, column=0, sticky="ew", padx=(0, 5))
             AppButton(
                 actions,
-                text="Restart this file",
+                text="Restart plots..." if len(self.batch_roi_tab_states) > 1 else "Restart this file",
                 variant="secondary",
-                command=self._restart_current_file,
+                command=self._request_roi_restart,
             ).grid(row=0, column=1, sticky="ew", padx=(5, 0))
             button_text, button_command, button_enabled = (
                 self._completion_notice_button_action()
@@ -3374,73 +3566,26 @@ class Step4Frame(SidebarStepFrame):
         if not self._select_next_incomplete_batch_roi_tab():
             self._refresh_completion_notice_progress()
 
-    def _next_image_action(self) -> tuple[str, str | None]:
-        """Find another unfinished image without requiring the current stack."""
-
-        label = "Go to next image"
-        notebook = getattr(self, "batch_roi_notebook", None)
-        states = getattr(self, "batch_roi_tab_states", {})
-        if notebook is None:
-            return label, None
-        try:
-            tabs = [str(tab) for tab in notebook.tabs() if str(tab) in states]
-            current = str(notebook.select())
-        except tk.TclError:
-            return label, None
-
-        # A single image normally produces sibling nasal and temporal folders.
-        # The nasal folder can have a descriptive name, as in older datasets.
-        temporal = None
-        if len(tabs) == 2:
-            folders = [states[tab].get("folder") for tab in tabs]
-            if all(folder is not None for folder in folders):
-                folders = [Path(folder) for folder in folders]
-                temporal_tabs = [
-                    tab for tab, folder in zip(tabs, folders)
-                    if folder.name.strip().lower() == "temporal"
-                ]
-                if folders[0].parent == folders[1].parent and len(temporal_tabs) == 1:
-                    temporal = temporal_tabs[0]
-                    label = "Go to temporal"
-
-        target = None
-        if temporal is not None:
-            if temporal != current and not states[temporal].get("complete", False):
-                target = temporal
-        else:
-            start = tabs.index(current) if current in tabs else -1
-            for offset in range(1, len(tabs) + 1):
-                candidate = tabs[(start + offset) % len(tabs)]
-                if candidate != current and not states[candidate].get("complete", False):
-                    target = candidate
-                    break
-
-        if (
-            getattr(self, "_stack_building", False)
-            or getattr(self, "_auto_detecting", False)
-            or getattr(self, "_auto_saving_roi", False)
-            or self.__dict__.get("_batch_roi_open_cancel") is not None
-        ):
-            target = None
-        return label, target
-
-    def _update_next_image_button_state(self) -> None:
-        button = getattr(self, "next_image_button", None)
-        if button is None:
-            return
-        label, target = self._next_image_action()
-        button.configure(text=label)
-        button.state(["!disabled"] if target is not None else ["disabled"])
-
-    def _go_to_next_image(self) -> None:
-        """Switch explicitly; normal tab activation preserves each image's edits."""
-
-        _label, target = self._next_image_action()
-        if target is None:
-            self._update_next_image_button_state()
-            return
-        self.batch_roi_notebook.select(target)
-        self._update_next_image_button_state()
+    def _next_roi_review_tab(self) -> str | None:
+        """Find another tab that still needs review, preferring the matched temporal image."""
+        notebook = self.__dict__.get("batch_roi_notebook")
+        current = self.__dict__.get("_active_batch_roi_tab")
+        states = self.__dict__.get("batch_roi_tab_states", {})
+        if notebook is None or current not in states:
+            return None
+        tabs = [str(tab) for tab in notebook.tabs() if str(tab) in states]
+        if current not in tabs:
+            return None
+        position = tabs.index(current)
+        candidates = [
+            key for key in tabs[position + 1:] + tabs[:position]
+            if not states[key].get("complete") and not self._batch_tab_stack_ready(key, states[key])
+        ]
+        if not candidates:
+            return None
+        folder = states[current].get("folder")
+        paired = self._paired_temporal_tab(Path(folder)) if folder is not None else None
+        return paired if paired in candidates else candidates[0]
 
     def _paired_temporal_tab(self, folder: Path) -> str | None:
         states = self.__dict__.get("batch_roi_tab_states", {})
@@ -3457,43 +3602,59 @@ class Step4Frame(SidebarStepFrame):
             return temporal[0]
         return None
 
-    def _queue_foveola_handoff(self, result: ISezResult) -> None:
-        path = self.__dict__.get("current_path")
-        if path is None:
+    def _queue_completed_roi_handoff(self) -> None:
+        """Advance after the last ROI decision, once its editor has settled."""
+        values = self.__dict__
+        path = values.get("current_path")
+        if (
+            path is None or values.get("_roi_review_handoff_after_id") is not None
+            or values.get("_stack_building", False) or values.get("_stack_build_complete", False)
+            or values.get("_batch_roi_open_cancel") is not None
+            or not self._all_rois_completed()
+        ):
             return
-        folder = Path(path).parent
-        temporal = folder.name.strip().casefold() == "temporal"
-        target = None if temporal else self._paired_temporal_tab(folder)
-        if not temporal and target is None:
+        temporal = Path(path).parent.name.strip().casefold() == "temporal"
+
+        def can_build():
+            return (
+                temporal and "fovea" in self.completed and "fovea" not in values.get("excluded_rois", ())
+                and not self._has_pending_stack_reviews()
+            )
+
+        if self._next_roi_review_tab() is None and not can_build():
             return
 
-        notebook = self.__dict__.get("batch_roi_notebook")
-        generation = self.__dict__.get("_roi_context_generation")
-        index = self.current_roi_idx
+        notebook = values.get("batch_roi_notebook")
+        active_tab = values.get("_active_batch_roi_tab")
+        generation = values.get("_roi_context_generation")
 
         def advance():
-            self._foveola_handoff_after_id = None
-            values = self.__dict__
+            self._roi_review_handoff_after_id = None
             if (values.get("_roi_context_generation") != generation
-                    or self.current_roi_idx != index or self.completed.get("fovea") is not result
+                    or values.get("current_path") != path
+                    or values.get("batch_roi_notebook") is not notebook
+                    or values.get("_active_batch_roi_tab") != active_tab
+                    or values.get("_batch_roi_selection") is not None
                     or values.get("_step4_destroying", False) or values.get("_stack_building", False)
                     or values.get("_stack_build_complete", False)
                     or values.get("_batch_roi_open_cancel") is not None
-                    or "fovea" in values.get("excluded_rois", ())
-                    or not self.winfo_viewable()):
+                    or not self.winfo_viewable() or not self._all_rois_completed()):
                 return
-            if values.get("_auto_detecting", False):
-                self._foveola_handoff_after_id = self.after(self.BACKGROUND_POLL_MS, advance)
+            if notebook is not None and str(notebook.select()) != active_tab:
+                return
+            if values.get("_auto_detecting", False) or values.get("_auto_saving_roi", False):
+                self._roi_review_handoff_after_id = self.after(self.BACKGROUND_POLL_MS, advance)
                 return
 
-            if temporal:
+            target = self._next_roi_review_tab()
+            if target is not None:
+                self._close_profile_zoom()
+                notebook.select(target)
+            elif can_build():
                 self._close_profile_zoom()
                 self._build_stack_outputs()
-            elif notebook is not None and target == self._paired_temporal_tab(folder):
-                notebook.select(target)
-                self._update_next_image_button_state()
 
-        self._foveola_handoff_after_id = self.after_idle(advance)
+        self._roi_review_handoff_after_id = self.after_idle(advance)
 
     def _refresh_completion_notice_progress(self) -> None:
         """Refresh a retained completed-tab card with current batch progress."""
@@ -3536,7 +3697,7 @@ class Step4Frame(SidebarStepFrame):
         self._stop_roi_review_pulse(redraw=redraw and not self.__dict__.get("_step4_destroying", False))
         self._roi_context_generation = getattr(self, "_roi_context_generation", 0) + 1
         batch_building = getattr(self, "_batch_stack_cancel", None) is not None
-        jobs = ["_auto_save_after_id", "_auto_detection_after_id", "_foveola_handoff_after_id"]
+        jobs = ["_auto_save_after_id", "_auto_detection_after_id", "_roi_review_handoff_after_id"]
         if not batch_building:
             jobs.append("_stack_build_after_id")
         for name in jobs:
@@ -3598,6 +3759,7 @@ class Step4Frame(SidebarStepFrame):
         self._dispose_roi_plot(self.canvas, self.figure)
         self.volume = None
         self.image = None
+        self.__dict__.pop("_roi_preview_cache", None)
         self.current_path = None
         self._source_snapshot = None
         self._saved_stack_files = None
@@ -3684,6 +3846,7 @@ class Step4Frame(SidebarStepFrame):
         )
         surface.place(x=0, y=0, relwidth=1, relheight=1)
         self._batch_roi_loading_surface = surface
+        self._update_roi_exclusion_button_state()
         message = ctk.CTkLabel(
             surface,
             text="Please wait, files are getting ready…",
@@ -3735,6 +3898,7 @@ class Step4Frame(SidebarStepFrame):
             surface.destroy()
         except tk.TclError:
             pass
+        self._update_roi_exclusion_button_state()
 
     def destroy(self) -> None:
         if self.__dict__.get("_step4_destroying", False):
@@ -3770,21 +3934,54 @@ class Step4Frame(SidebarStepFrame):
                 state[name] = None
         super().destroy()
 
-    def _restart_current_file(self) -> None:
-        """Clear the active file's ROI state so it can be processed again."""
-
-        if not _snapshot_is_current(self.__dict__.get("_source_snapshot")):
-            if self.__dict__.get("_active_batch_roi_tab"):
-                tab = self.batch_roi_notebook.nametowidget(self._active_batch_roi_tab)
-                self._activate_batch_roi_tab(tab)
-            elif self.current_path is not None:
-                self._load_path(self.current_path)
+    def _request_roi_restart(self) -> None:
+        """Let the user choose how many open files to restart."""
+        if self._stack_building or self._batch_roi_selection is not None:
             return
-        self._invalidate_roi_work()
+        if len(self.batch_roi_tab_states) <= 1:
+            self._restart_current_file()
+            return
+
+        generation = self._roi_context_generation
+        choice = _choose_step4_action(
+            self, "Restart plots", "Which files do you want to restart?",
+            "ROI selections and review status will be cleared for the chosen files. "
+            "Saved output files stay on disk until you build new stacks.",
+            (
+                ("current", "Restart this file", "secondary", 124),
+                ("all", "Restart all files", "secondary", 124),
+            ),
+        )
+        if choice in {"current", "all"} and generation == self._roi_context_generation:
+            self._restart_current_file(all_files=choice == "all")
+
+    def _restart_current_file(self, *, all_files: bool = False) -> None:
+        """Reset ROI decisions and keep the open images and saved files."""
+        source_changed = not _snapshot_is_current(self.__dict__.get("_source_snapshot"))
+        active_tab = self.__dict__.get("_active_batch_roi_tab")
+        self._invalidate_roi_work(redraw=False)
         self._hide_grid_notice()
         self._close_profile_zoom()
         self._cancel_roi_update_animations(redraw=False)
+        if all_files:
+            self._cancel_batch_roi_saved_scan()
+
+        for key, state in self.batch_roi_tab_states.items():
+            if key != active_tab and not all_files:
+                continue
+            state.pop("_roi_preview_cache", None)
+            state.update(
+                complete=False, completed={}, excluded_rois=set(), auto_detection_reviews={},
+                roi_clicks={}, roi_adjust_bounds={}, current_roi_idx=0, profile_clicks=[],
+                current_profile=None, last_results_dir=None, saved_stack_files=None,
+                _automatic_profile_review_ready=False, _automatic_profile_review_opened=False,
+            )
+            if key != active_tab:
+                state["_plot_completion_dirty"] = True
+                self._hide_grid_notice(self.batch_roi_notebook.nametowidget(key))
+
         self._stack_build_complete = False
+        self.__dict__.pop("_roi_preview_cache", None)
         self.completed.clear()
         self.excluded_rois = set()
         self.auto_detection_reviews.clear()
@@ -3801,23 +3998,24 @@ class Step4Frame(SidebarStepFrame):
         self.start_var.set("")
         self.end_var.set("")
 
-        tab_key = getattr(self, "_active_batch_roi_tab", None)
-        if tab_key:
-            state = self.batch_roi_tab_states.get(tab_key)
-            if state is not None:
-                state["complete"] = False
-                state["_automatic_profile_review_ready"] = False
-                state["_automatic_profile_review_opened"] = False
+        if source_changed:
+            self._on_saved_stack_invalidated(active_changed=False)
+            if active_tab is not None:
+                self._activate_batch_roi_tab(self.batch_roi_notebook.nametowidget(active_tab))
+            elif self.current_path is not None:
+                self._load_path(self.current_path)
+            return
+
         self._refresh_roi_list()
         self._select_roi_in_list()
         if self.image is not None:
             self._render_current_roi()
         self._sync_active_batch_roi_state()
         self._update_confirm_button_state()
-        self._update_build_stack_button_state()
-        self._update_continue_to_step5_button_state()
-        filename = self.current_path.name if self.current_path is not None else "file"
-        self.status_var.set(f"Restarted {filename}. Select the ROI lines again.")
+        self._on_saved_stack_invalidated(active_changed=False)
+        filename = self.current_path.parent.name if self.current_path is not None else "the current file"
+        scope = "all open files" if all_files else filename
+        self.status_var.set(f"Restarted {scope}. Choose Auto-detect ROIs to begin again.")
 
     def _set_batch_folder_label(self, folder: Path | None) -> None:
         if folder is None:
@@ -4121,7 +4319,6 @@ class Step4Frame(SidebarStepFrame):
                 self._batch_roi_open_cancel = None
                 loading_surface._step4_progress.set(1.0)
                 self._hide_batch_roi_loading_canvas()
-                self._update_next_image_button_state()
                 self._open_automatic_profile_review()
                 self._start_roi_review_pulse()
 
@@ -4529,6 +4726,8 @@ class Step4Frame(SidebarStepFrame):
             self._set_batch_folder_label(state.get("folder"))
             self.status_var.set(f"Opening {state['path']}…")
             self._update_confirm_button_state()
+        elif switching:
+            self._update_roi_exclusion_button_state()
         if self.__dict__.get("_batch_roi_selection_after_id") is None:
             self._poll_batch_roi_selection()
 
@@ -5043,7 +5242,26 @@ class Step4Frame(SidebarStepFrame):
         self._remember_current_roi_clicks()
         self.current_roi_idx = selected_idx
         self._load_current_roi_clicks()
+        self._update_roi_table_selection_style()
+        self._update_roi_exclusion_button_state()
         self._render_current_roi()
+
+    def _on_roi_table_checkbox_click(self, event) -> str | None:
+        table = self.roi_table
+        if (table.identify_column(event.x) != "#0"
+                or table.identify_region(event.x, event.y) not in {"tree", "cell"}):
+            return None
+        row = table.identify_row(event.y)
+        if row:
+            table.focus_set()
+            self._toggle_roi_exclusion(int(row))
+        return "break"
+
+    def _on_roi_table_checkbox_key(self, _event) -> str:
+        selection = self.roi_table.selection()
+        if selection:
+            self._toggle_roi_exclusion(int(selection[0]))
+        return "break"
 
     def _move_roi(self, delta: int) -> None:
         if self._awaiting_roi_tab_validation():
@@ -5108,10 +5326,18 @@ class Step4Frame(SidebarStepFrame):
             self.roi_table.focus(iid)
             self.after_idle(lambda: setattr(self, "_updating_roi_selection", False))
         self.roi_table.see(iid)
+        self._update_roi_table_selection_style()
+        self._update_roi_exclusion_button_state()
+
+    def _update_roi_table_selection_style(self) -> None:
+        review = self._roi_needs_review(self.current_roi_idx) and not self.__dict__.get("_stack_build_complete", False)
+        if review != self.__dict__.get("_roi_table_review_selected", False):
+            self.roi_table.configure(style="Review.Step4ROI.Treeview" if review else "Step4ROI.Treeview")
+            self._roi_table_review_selected = review
 
     @staticmethod
     def _result_metric_values(result: ISezResult | None) -> tuple[str, ...]:
-        """Measure a result using only worker-safe image and numeric operations."""
+        """Format ROI table measurements using worker-safe image and numeric operations."""
 
         if result is None:
             return tuple("" for _name in RESULTS_HEADERS[1:])
@@ -5131,7 +5357,7 @@ class Step4Frame(SidebarStepFrame):
                 return cached[1]
             with make_isez_plot_image(result) as image:
                 measurements = imagej_shape_measurements_from_frame(image)
-            values = tuple(f"{float(measurements.get(name, 0.0)):.3f}" for name in RESULTS_HEADERS[1:])
+            values = tuple(f"{float(measurements.get(name, 0.0)):.2f}" for name in RESULTS_HEADERS[1:])
             result._aidas_metric_values = (signature, values)
         except Exception:
             return tuple("" for _name in RESULTS_HEADERS[1:])
@@ -5151,21 +5377,37 @@ class Step4Frame(SidebarStepFrame):
         if not reuse_rows:
             self.roi_table.delete(*existing)
         updated = []
+        review_open = not self.__dict__.get("_stack_build_complete", False)
         for index, roi in enumerate(self.rois):
-            excluded = roi.suffix in self.__dict__.get("excluded_rois", ())
-            needs_review = self._roi_needs_review(index)
-            if excluded or (needs_review and self.__dict__.get("_stack_build_complete", False)):
-                roi_label = f"{roi.suffix} (excluded)" if excluded else f"{roi.suffix} (omitted)"
-            else:
-                roi_label = f"{roi.suffix} !" if needs_review else roi.suffix
-            values = (roi_label, *self._roi_metric_values(roi))
-            updated.append(values)
+            excluded = self._is_roi_excluded(index)
+            icon = self._roi_checkbox_images["unchecked" if excluded else "checked"]
+            roi_label = "21" if roi.suffix == "fovea" else roi.suffix
+            metrics = self._roi_metric_values(roi)
+            needs_review = review_open and self._roi_needs_review(index)
+            if needs_review:
+                if roi.suffix not in self.completed:
+                    metrics = self._result_metric_values(self._roi_overview_result(index))
+                metrics = tuple(value or "N/A" for value in metrics)
+            tags = ("roi_review",) if needs_review else ()
+            values = (roi_label, *metrics)
+            row = (excluded, tags, values)
+            updated.append(row)
             if reuse_rows:
-                if index >= len(previous) or previous[index] != values:
-                    self.roi_table.item(str(index), values=values)
+                if index >= len(previous) or previous[index] != row:
+                    self.roi_table.item(str(index), image=icon, values=values, tags=tags)
             else:
-                self.roi_table.insert("", "end", iid=str(index), values=values)
+                self.roi_table.insert("", "end", iid=str(index), image=icon, values=values, tags=tags)
         self._roi_list_values = updated
+        excluded_count = sum(excluded for excluded, _, _ in updated)
+        if excluded_count == len(updated):
+            header_state = "unchecked"
+        elif excluded_count == 0:
+            header_state = "checked"
+        else:
+            header_state = "mixed"
+        if header_state != self.__dict__.get("_roi_header_checkbox_state"):
+            self.roi_table.heading("#0", image=self._roi_checkbox_images[header_state])
+            self._roi_header_checkbox_state = header_state
         self._select_roi_in_list()
         self._update_build_stack_button_state()
 
@@ -5434,11 +5676,12 @@ class Step4Frame(SidebarStepFrame):
         self.ax_profile.set_position([0.12, 0.085, 0.78, 0.30])
         title.set(text=f"ROI {roi.suffix}", color=palette["text"])
         title.get_bbox_patch().set_facecolor(palette["axes"])
+        bounds = self.profile_clicks[:2] or self._review_estimate_bounds(roi.suffix) or ()
         for idx, boundary in enumerate(boundaries):
             boundary.set_color(palette["primary"] if idx == 0 else palette["danger"])
-            boundary.set_visible(idx < len(self.profile_clicks[:2]))
-            if idx < len(self.profile_clicks[:2]):
-                boundary.set_xdata([self.profile_clicks[idx]] * 2)
+            boundary.set_visible(idx < len(bounds))
+            if idx < len(bounds):
+                boundary.set_xdata([bounds[idx]] * 2)
 
         canvas_widget = self.canvas.get_tk_widget()
         if not canvas_widget.winfo_manager():
@@ -5454,33 +5697,60 @@ class Step4Frame(SidebarStepFrame):
         self._update_confirm_button_state()
         self._start_roi_review_pulse()
 
+    def _review_estimate_bounds(self, suffix: str) -> tuple[float, float] | None:
+        """Return unsaved boundaries for a vetted estimate awaiting confirmation."""
+        if (suffix in self.completed or suffix in self.__dict__.get("excluded_rois", ())
+                or self.__dict__.get("_stack_build_complete", False)):
+            return None
+        review = self.__dict__.get("auto_detection_reviews", {}).get(suffix)
+        if isinstance(review, ProfileBoundaryDetection) and review.extended_end_search:
+            return float(review.start), float(review.end)
+        return None
+
     def _roi_overview_result(self, index: int) -> ISezResult | None:
         if self.image is None or index >= len(self.rois):
             return None
         roi = self.rois[index]
         if roi.suffix in self.__dict__.get("excluded_rois", ()):
             return None
+        confirmed = self.completed.get(roi.suffix)
         if index == self.current_roi_idx:
             clicks = list(self.profile_clicks[:2])
             # A completed ROI can be edited.  Prefer the current two-point
             # selection so the overview previews the replacement result before
             # the idle auto-save updates ``self.completed`` and the table.
-            if len(clicks) < 2:
-                return self.completed.get(roi.suffix)
-        elif roi.suffix in self.completed:
-            return self.completed[roi.suffix]
+            if len(clicks) < 2 and confirmed is not None:
+                return confirmed
+        elif confirmed is not None:
+            return confirmed
         else:
             clicks = list((self.roi_clicks.get(roi.suffix) or [])[:2])
+        if not clicks:
+            clicks = self._review_estimate_bounds(roi.suffix) or ()
         if len(clicks) < 2:
             return None
 
+        adjust_bounds = self._should_adjust_roi_bounds(roi.suffix)
+        preview_key = (roi, clicks[0], clicks[1], adjust_bounds)
+        # The plot grid and the review row share the same provisional result.
+        values = self.__dict__
+        state = values.get("batch_roi_tab_states", {}).get(values.get("_active_batch_roi_tab"), values)
+        source, previews = state.get("_roi_preview_cache", (None, None))
+        if source is not self.image:
+            previews = {}
+            state["_roi_preview_cache"] = (self.image, previews)
+        cached = previews.get(roi.suffix)
+        if cached is not None and cached[0] == preview_key:
+            return cached[1]
         try:
-            return analyze_and_save_roi(
+            result = analyze_and_save_roi(
                 self.image, roi, start_click=clicks[0], end_click=clicks[1],
-                adjust_bounds=self._should_adjust_roi_bounds(roi.suffix),
+                adjust_bounds=adjust_bounds,
             )
         except Exception:
             return None
+        previews[roi.suffix] = (preview_key, result)
+        return result
 
     def _draw_roi_overview_grid(self) -> None:
         from matplotlib.collections import LineCollection
@@ -5935,20 +6205,9 @@ class Step4Frame(SidebarStepFrame):
         if self._profile_zoom_dialog is not dialog:
             return
         self._profile_zoom_dialog = None
-        if self.__dict__.get("_foveola_handoff_after_id") is not None:
+        if self.__dict__.get("_roi_review_handoff_after_id") is not None:
             return
-        if getattr(dialog, "review_confirmed", False) is not True or not self._pending_review_indices():
-            self._start_roi_review_pulse()
-            return
-        generation = self._roi_context_generation
-        index = self.current_roi_idx
-
-        def review_next():
-            if (self._roi_context_generation == generation and self.current_roi_idx == index
-                    and self._profile_zoom_dialog is None):
-                self._review_next_plot()
-
-        self.after_idle(review_next)
+        self._start_roi_review_pulse()
 
     def _close_profile_zoom(self) -> None:
         dialog = getattr(self, "_profile_zoom_dialog", None)
@@ -5960,10 +6219,8 @@ class Step4Frame(SidebarStepFrame):
         except tk.TclError:
             pass
 
-    def _open_profile_zoom(self, index: int, *, navigation_indices: list[int] | None = None) -> None:
+    def _open_profile_zoom(self, index: int) -> None:
         if self.image is None or index != self.current_roi_idx:
-            return
-        if self.rois[index].suffix in self.__dict__.get("excluded_rois", set()):
             return
         if getattr(self, "_opening_profile_zoom", False):
             return
@@ -5992,34 +6249,18 @@ class Step4Frame(SidebarStepFrame):
             if options is None:
                 return
             self._stop_roi_review_pulse()
-            available = navigation_indices
-            foveola_after = None
-            if options.get("review_required", False):
-                available = [index]
-            elif available is None:
-                finished = self.__dict__.get("_stack_build_complete", False)
-                available = []
-                for candidate in range(len(self.rois)):
-                    if self._roi_needs_review(candidate):
-                        if finished:
-                            continue
-                    elif self._roi_overview_result(candidate) is None:
-                        continue
-                    available.append(candidate)
-                peripheral = [candidate for candidate in available
-                              if candidate < AUTO_MANUAL_ONLY_ROI_INDEX]
-                if peripheral and len(self.rois) > AUTO_MANUAL_ONLY_ROI_INDEX:
-                    foveola_after = max(peripheral)
+            has_foveola = len(self.rois) > AUTO_MANUAL_ONLY_ROI_INDEX
             self._profile_zoom_dialog = Step4ProfileZoomDialog(
                 self, **options,
-                navigation_indices=available,
+                navigation_indices=list(range(len(self.rois))),
                 on_navigate=self._navigate_profile_zoom,
                 on_preview=self._profile_zoom_measurements,
                 on_apply=self._apply_profile_zoom_clicks,
                 on_save=self._save_profile_zoom_clicks,
                 on_close=self._profile_zoom_closed,
-                on_foveola=self._continue_to_foveola if foveola_after is not None else None,
-                foveola_after_index=foveola_after,
+                on_set_excluded=self._set_profile_zoom_exclusion,
+                on_foveola=self._continue_to_foveola if has_foveola else None,
+                foveola_after_index=AUTO_MANUAL_ONLY_ROI_INDEX - 1 if has_foveola else None,
             )
         except Exception as exc:
             self._profile_zoom_dialog = None
@@ -6031,7 +6272,7 @@ class Step4Frame(SidebarStepFrame):
             self._start_roi_review_pulse()
 
     def _open_automatic_profile_review(self) -> None:
-        """Browse finished peripheral ROIs once after automatic detection."""
+        """Open the full profile sequence once after automatic detection."""
         values = self.__dict__
         if (values.get("image") is None or values.get("_step4_destroying", False)
                 or values.get("_stack_building", False) or values.get("_stack_build_complete", False)
@@ -6048,22 +6289,19 @@ class Step4Frame(SidebarStepFrame):
         state["_automatic_profile_review_opened"] = True
         if values.get("_profile_zoom_dialog") is not None:
             return
-        excluded = values.get("excluded_rois", ())
-        available = [
-            index for index, roi in enumerate(self.rois[:AUTO_MANUAL_ONLY_ROI_INDEX])
-            if self.completed.get(roi.suffix) is not None and roi.suffix not in excluded
-            and not self._roi_needs_review(index)
-        ]
-        if not available:
+        if not any(
+            self.completed.get(roi.suffix) is not None
+            and not (self._is_roi_excluded(index) or self._roi_needs_review(index))
+            for index, roi in enumerate(self.rois[:AUTO_MANUAL_ONLY_ROI_INDEX])
+        ):
             return
-        first = available[0]
-        if first != self.current_roi_idx:
+        if self.current_roi_idx != 0:
             self._remember_current_roi_clicks()
-            self.current_roi_idx = first
+            self.current_roi_idx = 0
             self._load_current_roi_clicks()
             self._select_roi_in_list()
             self._render_current_roi()
-        self._open_profile_zoom(first, navigation_indices=available)
+        self._open_profile_zoom(0)
         if values.get("batch_roi_notebook") is not None:
             self._sync_active_batch_roi_state()
 
@@ -6085,20 +6323,20 @@ class Step4Frame(SidebarStepFrame):
     def _profile_zoom_options(self, index: int) -> dict | None:
         if self.image is None or not 0 <= index < len(self.rois):
             return None
-        needs_review = self._roi_needs_review(index)
-        if needs_review and self.__dict__.get("_stack_build_complete", False):
-            return None
-        result = None if needs_review else self._roi_overview_result(index)
-        if result is None and not needs_review:
-            return None
         roi = self.rois[index]
+        excluded = self._is_roi_excluded(index)
+        review = self.__dict__.get("auto_detection_reviews", {}).get(roi.suffix)
+        needs_review = review is not None
+        confirmed = self.completed.get(roi.suffix)
+        result = confirmed if excluded else (None if needs_review else self._roi_overview_result(index))
         if index == self.current_roi_idx:
             clicks = list(self.profile_clicks[:2])
         else:
             clicks = list(getattr(self, "roi_clicks", {}).get(roi.suffix, [])[:2])
         if len(clicks) < 2 and result is not None:
             clicks = [float(result.start), float(result.end)]
-        confirmed = self.completed.get(roi.suffix)
+        if not clicks:
+            clicks = self._review_estimate_bounds(roi.suffix) or ()
         return {
             "roi_index": index, "roi_suffix": "21" if roi.suffix == "fovea" else roi.suffix,
             "profile": intensity_profile(self.image, roi),
@@ -6109,8 +6347,15 @@ class Step4Frame(SidebarStepFrame):
                                    if confirmed is not None else None,
             "requires_confirmation": confirmed is None or needs_review,
             "review_required": needs_review,
-            "review_has_more": needs_review and len(self._pending_review_indices()) > 1,
+            "excluded": excluded,
+            "can_change_exclusion": self._can_change_roi_exclusion(),
+            "read_only": self.__dict__.get("_stack_build_complete", False) and (confirmed is None or needs_review),
         }
+
+    def _set_profile_zoom_exclusion(self, index: int, excluded: bool) -> bool:
+        if self.image is not None and index == self.current_roi_idx:
+            return self._set_roi_exclusion(index, excluded, close_zoom=False)
+        return 0 <= index < len(self.rois) and self._is_roi_excluded(index)
 
     def _navigate_profile_zoom(self, index: int) -> dict | None:
         """Select an available ROI without closing its editor or saving edits."""
@@ -6292,28 +6537,8 @@ class Step4Frame(SidebarStepFrame):
         if self.start_var.get().strip() and self.end_var.get().strip():
             self._apply_entry_clicks(show_errors=False)
 
-    def _clear_clicks(self) -> None:
-        if self._awaiting_roi_tab_validation():
-            return
-        self._close_profile_zoom()
-        suffix = self._current_roi_suffix()
-        if suffix in self.__dict__.get("excluded_rois", set()):
-            return
-        self._mark_roi_manually_edited()
-        self._cancel_roi_update_animation(suffix, redraw=False)
-        self.profile_clicks.clear()
-        self.roi_clicks.pop(suffix, None)
-        self.completed.pop(suffix, None)
-        getattr(self, "_roi_adjust_bounds", {}).pop(suffix, None)
-        self.start_var.set("")
-        self.end_var.set("")
-        self._refresh_roi_list()
-        if self.batch_roi_notebook is not None and self._active_batch_roi_tab:
-            self._sync_active_batch_roi_state()
-        self._render_current_roi()
-
     def _update_confirm_button_state(self) -> None:
-        self._update_clear_button_state()
+        self._update_roi_exclusion_button_state()
         self._update_auto_detect_button_state()
         for button in (getattr(self, "previous_roi_button", None), getattr(self, "next_roi_button", None)):
             if button is not None:
@@ -6329,7 +6554,6 @@ class Step4Frame(SidebarStepFrame):
         return True
 
     def _update_auto_detect_button_state(self) -> None:
-        self._update_next_image_button_state()
         button = getattr(self, "auto_detect_button", None)
         if button is None:
             return
@@ -6341,49 +6565,85 @@ class Step4Frame(SidebarStepFrame):
         )
         button.state(["!disabled"] if enabled else ["disabled"])
 
-    def _update_clear_button_state(self) -> None:
-        enabled = (
-            bool(self.profile_clicks) and self.image is not None
-            and self._current_roi_suffix() not in self.__dict__.get("excluded_rois", ())
-            and not self.__dict__.get("_stack_building", False)
-            and not self.__dict__.get("_stack_build_complete", False)
-        )
-        for button in (getattr(self, "clear_button", None),):
-            if button is None:
-                continue
-            if enabled:
-                button.state(["!disabled"])
-            else:
-                button.state(["disabled"])
+    def _update_roi_exclusion_button_state(self) -> None:
+        button = self.__dict__.get("roi_exclusion_button")
+        if button is None:
+            return
+        index = self.current_roi_idx
+        valid = 0 <= index < len(self.rois)
+        text = "Include" if valid and self._is_roi_excluded(index) else "Exclude"
+        state = "normal" if valid and self._can_change_roi_exclusion() else "disabled"
+        if button.cget("text") != text:
+            button.set_variant("primary" if text == "Include" else "warning")
+            button.configure(text=text, image=self._roi_inclusion_icons[text], state=state)
+        elif button.cget("state") != state:
+            button.configure(state=state)
 
     def _can_change_roi_exclusion(self) -> bool:
         return (
             self._has_current_roi_input()
+            and not self._awaiting_roi_tab_validation()
             and not self.__dict__.get("_stack_building", False)
             and not self.__dict__.get("_stack_build_complete", False)
             and self.__dict__.get("_batch_roi_loading_surface") is None
         )
 
+    def _is_roi_excluded(self, index: int) -> bool:
+        return self.rois[index].suffix in self.__dict__.get("excluded_rois", ())
+
     def _toggle_roi_exclusion(self, index: int) -> None:
-        """Keep an explicit blank export slot without discarding a user's edits."""
-        if not self._can_change_roi_exclusion() or not 0 <= index < len(self.rois):
+        if 0 <= index < len(self.rois):
+            self._set_roi_exclusion(index, not self._is_roi_excluded(index))
+
+    def _toggle_all_roi_exclusions(self) -> None:
+        if not self.rois or not self._can_change_roi_exclusion():
             return
-        self._close_profile_zoom()
+        suffixes = {roi.suffix for roi in self.rois}
+        excluded = suffixes.intersection(self.excluded_rois)
+        if excluded:
+            self._apply_roi_exclusions(excluded, False, "Included all ROIs in this file.")
+        else:
+            # Keep the file open so clearing all checkboxes can start a new selection.
+            self._apply_roi_exclusions(suffixes, True, "Excluded all ROIs in this file. Their Excel cells will be blank.")
+
+    def _set_roi_exclusion(self, index: int, excluded: bool, *, close_zoom: bool = True) -> bool:
+        """Return the exclusion state while preserving saved edits and export slots."""
+        if not 0 <= index < len(self.rois):
+            return False
+        was_excluded = self._is_roi_excluded(index)
+        if excluded == was_excluded or not self._can_change_roi_exclusion():
+            return was_excluded
+        suffix = self.rois[index].suffix
+        if excluded:
+            message = f"Excluded ROI {suffix}. Its rrMCP/AR cell will be blank in Excel."
+        else:
+            message = f"Included ROI {suffix}. Review its boundaries before building the stack."
+        self._apply_roi_exclusions({suffix}, excluded, message, close_zoom=close_zoom)
+        if excluded and (suffix not in self.completed or suffix in self.__dict__.get("auto_detection_reviews", {})):
+            self._queue_completed_roi_handoff()
+        return excluded
+
+    def _apply_roi_exclusions(
+        self, suffixes: set[str], excluded: bool, message: str, *, close_zoom: bool = True,
+    ) -> None:
+        if close_zoom:
+            self._close_profile_zoom()
         pending = self.__dict__.get("_auto_save_after_id")
-        if pending is not None and index == self.current_roi_idx:
+        current = self.current_roi_idx
+        if pending is not None and 0 <= current < len(self.rois) and self.rois[current].suffix in suffixes:
             self.after_cancel(pending)
             self._auto_save_after_id = None
-        suffix = self.rois[index].suffix
-        self._mark_roi_manually_edited(suffix)
+        for suffix in suffixes:
+            self._mark_roi_manually_edited(suffix)
         self._remember_current_roi_clicks()
-        excluded = self.__dict__.setdefault("excluded_rois", set())
-        if suffix in excluded:
-            excluded.remove(suffix)
-            self.status_var.set(f"Included ROI {suffix}. Review its boundaries before building the stack.")
+        exclusions = self.__dict__.setdefault("excluded_rois", set())
+        if excluded:
+            exclusions.update(suffixes)
+            for suffix in suffixes:
+                self._cancel_roi_update_animation(suffix, redraw=False)
         else:
-            excluded.add(suffix)
-            self._cancel_roi_update_animation(suffix, redraw=False)
-            self.status_var.set(f"Excluded ROI {suffix}. Its rrMCP/AR cell will be blank in Excel.")
+            exclusions.difference_update(suffixes)
+        self.status_var.set(message)
         self._sync_active_batch_roi_state()
         self._refresh_roi_list()
         self._render_current_roi()
@@ -6410,6 +6670,15 @@ class Step4Frame(SidebarStepFrame):
             roi.suffix in self.completed or roi.suffix in excluded for roi in self.rois
         )
 
+    def _has_pending_stack_reviews(self) -> bool:
+        states = self.__dict__.get("batch_roi_tab_states", {})
+        if states:
+            return any(
+                not state.get("complete") and self._stack_review_suffixes(key, state)
+                for key, state in states.items()
+            )
+        return not self.__dict__.get("_stack_build_complete", False) and bool(self._stack_review_suffixes())
+
     def _update_roi_action_emphasis(self, build_ready: bool) -> None:
         """Highlight the next useful ROI action without changing availability."""
 
@@ -6424,49 +6693,60 @@ class Step4Frame(SidebarStepFrame):
         auto_detect_button = getattr(self, "auto_detect_button", None)
         if auto_detect_button is not None:
             review_ready = bool(self._stack_review_suffixes())
-            auto_detect_button.set_variant("secondary" if build_ready or continue_ready or review_ready else "primary")
+            fresh_input = self._has_current_roi_input() and not continue_ready and not any(
+                self.__dict__.get(name) for name in (
+                    "completed", "roi_clicks", "profile_clicks", "excluded_rois", "auto_detection_reviews",
+                )
+            )
+            detection_next = fresh_input or not (build_ready or continue_ready or review_ready)
+            auto_detect_button.set_variant("success" if detection_next else "secondary")
 
         build_button = getattr(self, "build_stacks_button", None)
         if build_button is not None:
             build_button.set_variant("primary" if build_ready else "secondary")
 
     def _update_build_stack_button_state(self) -> None:
-        if self.build_stacks_button is None:
+        self._update_roi_exclusion_button_state()
+        button = self.build_stacks_button
+        if button is None:
             return
+        tooltip = self.__dict__.get("_build_stack_tooltip")
         states = getattr(self, "batch_roi_tab_states", {})
         if states:
             total = len(states)
             ready_count = sum(self._batch_tab_stack_ready(key, state) for key, state in states.items())
-            needs_review = any(
-                not state.get("complete") and self._stack_review_suffixes(key, state)
-                for key, state in states.items()
-            )
         elif self._has_current_roi_input():
             total = 1
             unfinished = not getattr(self, "_stack_build_complete", False)
             ready_count = int(unfinished and self._all_rois_completed())
-            needs_review = unfinished and bool(self._stack_review_suffixes())
         else:
-            self.build_stacks_button.configure(text="Build Stack — no image loaded")
+            button.configure(text="Build Stack — no image loaded")
+            if tooltip is not None:
+                tooltip.text = "Open a flattened image to build a stack."
             self._update_roi_action_emphasis(False)
-            self.build_stacks_button.state(["disabled"])
+            button.state(["disabled"])
             return
-        self.build_stacks_button.configure(text=(
-            "Build Stack…" if needs_review else f"Build Stack ({ready_count}/{total} ready to build)"
-        ))
-        build_ready = (
-            (ready_count > 0 or needs_review)
-            and not getattr(self, "_stack_building", False)
-            and not getattr(self, "_auto_detecting", False)
-        )
-        self._update_roi_action_emphasis(build_ready and not needs_review)
-        if build_ready:
-            self.build_stacks_button.state(["!disabled"])
+        needs_review = self._has_pending_stack_reviews()
+        button.configure(text="Build Stack" if needs_review else f"Build Stack ({ready_count}/{total} ready to build)")
+        building = self.__dict__.get("_stack_building", False)
+        detecting = self.__dict__.get("_auto_detecting", False)
+        build_ready = ready_count > 0 and not (needs_review or building or detecting)
+        if building:
+            detail = "Stack creation is running."
+        elif detecting:
+            detail = "Wait for automatic detection to finish."
+        elif needs_review:
+            detail = "Confirm or exclude every plot marked for review before building stacks."
+        elif build_ready:
+            detail = "Build output stacks for every ready file."
         else:
-            self.build_stacks_button.state(["disabled"])
+            detail = "Confirm or exclude all ROIs in an unfinished file to make it ready to build."
+        if tooltip is not None:
+            tooltip.text = detail
+        self._update_roi_action_emphasis(build_ready)
+        button.state(["!disabled"] if build_ready else ["disabled"])
 
     def _update_continue_to_step5_button_state(self, force_enable: bool = False) -> None:
-        self._update_next_image_button_state()
         button = getattr(self, "continue_to_step5_button", None)
         if button is None:
             return
@@ -6635,30 +6915,21 @@ class Step4Frame(SidebarStepFrame):
         detections_by_index: dict[int, ProfileBoundaryDetection] = {}
         detection_errors: dict[int, str] = {}
         profiles_by_index: dict[int, np.ndarray] = {}
+        detection_options = dict(
+            start_range=(parameters["step4_auto_start_min"], parameters["step4_auto_start_max"]),
+            end_range=(parameters["step4_auto_end_min"], parameters["step4_auto_end_max"]),
+            smoothing_window=parameters["step4_auto_savgol_window"],
+            confidence_threshold=parameters["step4_auto_confidence_percent"] / 100.0,
+            minimum_quadratic_r2=parameters["step4_auto_min_quadratic_r2"],
+        )
+        tolerance = parameters["step4_auto_consistency_tolerance"]
         for index, roi in enumerate(rois):
             try:
                 if index == AUTO_MANUAL_ONLY_ROI_INDEX or roi.suffix in excluded_suffixes:
                     continue
                 profile = intensity_profile(image, roi)
                 profiles_by_index[index] = profile
-                detections_by_index[index] = detect_profile_boundaries(
-                    profile,
-                    start_range=(
-                        parameters["step4_auto_start_min"],
-                        parameters["step4_auto_start_max"],
-                    ),
-                    end_range=(
-                        parameters["step4_auto_end_min"],
-                        parameters["step4_auto_end_max"],
-                    ),
-                    smoothing_window=parameters["step4_auto_savgol_window"],
-                    confidence_threshold=(
-                        parameters["step4_auto_confidence_percent"] / 100.0
-                    ),
-                    minimum_quadratic_r2=parameters[
-                        "step4_auto_min_quadratic_r2"
-                    ],
-                )
+                detections_by_index[index] = detect_profile_boundaries(profile, **detection_options)
             except Exception as exc:
                 detection_errors[index] = str(exc)
             finally:
@@ -6668,9 +6939,15 @@ class Step4Frame(SidebarStepFrame):
         ordered_indexes = sorted(detections_by_index)
         consistent = apply_profile_detection_consistency(
             [detections_by_index[index] for index in ordered_indexes],
-            minimum_tolerance=parameters["step4_auto_consistency_tolerance"],
+            minimum_tolerance=tolerance,
         )
         detections_by_index = dict(zip(ordered_indexes, consistent))
+        rejections = {
+            index: _auto_boundary_rejection(profiles_by_index[index], detection)
+            for index, detection in detections_by_index.items()
+        }
+        reference = [detection for index, detection in detections_by_index.items()
+                     if detection.accepted and rejections[index] is None]
 
         completed: dict[str, ISezResult] = {}
         reviews: dict[str, ProfileBoundaryDetection | str] = {}
@@ -6688,12 +6965,19 @@ class Step4Frame(SidebarStepFrame):
                     review_count += 1
                     continue
                 detection = detections_by_index.get(index)
-                if detection is None:
+                if detection is not None:
+                    rejection = rejections[index]
+                else:
+                    rejection = detection_errors.get(index, "automatic detection failed")
+                if rejection is not None:
                     removed_clicks.add(roi.suffix)
-                    reviews[roi.suffix] = detection_errors.get(
-                        index,
-                        "automatic detection failed",
-                    )
+                    suggestion = None
+                    if detection is not None:
+                        suggestion = _extended_end_suggestion(
+                            profiles_by_index[index], reference=reference,
+                            minimum_tolerance=tolerance, **detection_options,
+                        )
+                    reviews[roi.suffix] = suggestion or rejection
                     review_count += 1
                     continue
 
@@ -6749,6 +7033,7 @@ class Step4Frame(SidebarStepFrame):
     def _apply_auto_detection_run(self, result: AutoDetectionRunResult) -> None:
         """Apply worker results and redraw Step 4 on Tk's owning thread."""
 
+        was_ready = self._all_rois_completed()
         edited = self.__dict__.get("_auto_detection_edited_suffixes", set())
         protected = edited | self.__dict__.get("excluded_rois", set())
         # A worker uses the snapshot captured at launch. User corrections made
@@ -6802,7 +7087,9 @@ class Step4Frame(SidebarStepFrame):
             state = self.batch_roi_tab_states.get(self._active_batch_roi_tab, state)
         state["_automatic_profile_review_ready"] = True
         state["_automatic_profile_review_opened"] = preserve_selection
-        if not preserve_selection:
+        if not was_ready:
+            self._queue_completed_roi_handoff()
+        if not preserve_selection and self.__dict__.get("_roi_review_handoff_after_id") is None:
             self._open_automatic_profile_review()
         self._start_roi_review_pulse()
 
@@ -6961,9 +7248,11 @@ class Step4Frame(SidebarStepFrame):
             self.stats_var.set("")
             return
         if len(self.profile_clicks) < 2:
-            self.profile_status_var.set(
-                f"ROI {roi.suffix}: {self._line_positioning_hint()}"
-            )
+            if not self.profile_clicks and self._review_estimate_bounds(roi.suffix) is not None:
+                hint = "Suggested boundaries. Double-click the tile to confirm or adjust them."
+            else:
+                hint = self._line_positioning_hint()
+            self.profile_status_var.set(f"ROI {roi.suffix}: {hint}")
             self.stats_var.set("")
             return
 
@@ -7049,7 +7338,7 @@ class Step4Frame(SidebarStepFrame):
             )
             self.completed[roi.suffix] = result
             self.roi_clicks[roi.suffix] = [float(result.start), float(result.end)]
-            self.auto_detection_reviews.pop(roi.suffix, None)
+            resolved_review = self.auto_detection_reviews.pop(roi.suffix, None) is not None
         except Exception as exc:
             messagebox.showerror(
                 "Step 4",
@@ -7065,7 +7354,7 @@ class Step4Frame(SidebarStepFrame):
         if self.batch_roi_notebook is not None and self._active_batch_roi_tab:
             self._sync_active_batch_roi_state()
 
-        if build_after:
+        if build_after and not self._has_pending_stack_reviews():
             self._select_roi_in_list()
             self._render_current_roi()
             self._build_stack_outputs()
@@ -7082,8 +7371,8 @@ class Step4Frame(SidebarStepFrame):
             if self.canvas is not None:
                 self.canvas.draw()
             self._update_build_stack_button_state()
-        if roi.suffix == "fovea" and not replacing_completed_roi:
-            self._queue_foveola_handoff(result)
+        if not replacing_completed_roi or resolved_review:
+            self._queue_completed_roi_handoff()
         return True
 
     @staticmethod
@@ -7207,18 +7496,10 @@ class Step4Frame(SidebarStepFrame):
         self, count: int, *, can_save_without: bool, skipped_images: int = 0
     ) -> str | None:
         """Ask for explicit consent before omitting any flagged plots."""
-        parent = self.winfo_toplevel()
-        window = tk.Toplevel(self, background=COLORS.surface)
-        window.withdraw()
-        window.title("Review before saving")
-        window.transient(parent)
-        window.resizable(False, False)
-        apply_app_icon_to(window)
-        body = ctk.CTkFrame(window, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=24, pady=20)
         heading = "1 plot still needs review" if count == 1 else f"{count} plots still need review"
-        ctk.CTkLabel(body, text=heading, font=ctk.CTkFont(size=17, weight="bold")).pack(anchor="w")
         detail = "Check the start and end boundaries before saving."
+        review_label = "Review 1 plot" if count == 1 else f"Review {count} plots"
+        actions = [("review", review_label, "warning", 115)]
         if can_save_without:
             detail = (
                 "Saving now will omit this plot from the results."
@@ -7228,48 +7509,9 @@ class Step4Frame(SidebarStepFrame):
                 detail += " Results for 1 incomplete image will stay unsaved."
             elif skipped_images > 1:
                 detail += f" Results for {skipped_images} incomplete images will stay unsaved."
-        ctk.CTkLabel(
-            body, text=detail, justify="left", wraplength=370,
-        ).pack(anchor="w", pady=(6, 18))
-
-        choice = None
-
-        def close(action=None):
-            nonlocal choice
-            choice = action
-            window.destroy()
-
-        actions = ctk.CTkFrame(body, fg_color="transparent")
-        actions.pack(anchor="e")
-        AppButton(
-            actions, text="Review 1 plot" if count == 1 else f"Review {count} plots",
-            variant="warning", command=lambda: close("review"), width=115,
-        ).pack(side="left", padx=(0, LAYOUT.space_xs))
-        if can_save_without:
-            AppButton(
-                actions, text="Save without this plot" if count == 1 else f"Save without these {count} plots",
-                variant="success", command=lambda: close("save"), width=175,
-            ).pack(side="left", padx=(0, LAYOUT.space_xs))
-        AppButton(
-            actions, text="Cancel", variant="danger", command=close, width=80,
-        ).pack(side="left")
-        window.protocol("WM_DELETE_WINDOW", close)
-        window.bind("<Escape>", lambda _event: close())
-        window.bind("<Return>", lambda _event: close("review"))
-        if install_dialog_title_bar(window) is None:
-            apply_windows_titlebar_colors(
-                window, background=COLOR_PAIRS["window_chrome"], foreground=COLOR_PAIRS["text"],
-            )
-        window.update_idletasks()
-        bounds = work_area_bounds(parent)
-        x, y = centered_position(bounds, window.winfo_reqwidth(), window.winfo_reqheight())
-        window.geometry(f"{x:+d}{y:+d}")
-        window.deiconify()
-        window.update_idletasks()
-        window.grab_set()
-        window.focus_set()
-        self.wait_window(window)
-        return choice
+            save_label = "Save without this plot" if count == 1 else f"Save without these {count} plots"
+            actions.append(("save", save_label, "success", 175))
+        return _choose_step4_action(self, "Review before saving", heading, detail, actions, default="review")
 
     def _build_stack_outputs(self) -> None:
         if getattr(self, "_stack_building", False):

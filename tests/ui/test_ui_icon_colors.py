@@ -7,6 +7,7 @@ from PIL import Image
 
 from aidas.ui.components import AppButton
 from aidas.ui.theme import (
+    CLASSIC_COLOR_PAIRS, MODERN_COLOR_PAIRS,
     apply_appearance_mode, get_interface_mode, refresh_interface_widgets,
     set_interface_mode,
 )
@@ -31,6 +32,13 @@ def _contrast(foreground, background):
 
 
 class UIIconColorTests(unittest.TestCase):
+    def test_success_button_palette_is_uniform_across_interfaces_and_appearances(self):
+        for token in ("success_button", "success_hover", "on_success_button"):
+            with self.subTest(token=token):
+                light, dark = MODERN_COLOR_PAIRS[token]
+                self.assertEqual(light, dark)
+                self.assertEqual(CLASSIC_COLOR_PAIRS[token], (light, dark))
+
     def test_build_stack_keeps_source_colors_when_enabled_after_emphasis_changes(self):
         try:
             root = ctk.CTk()

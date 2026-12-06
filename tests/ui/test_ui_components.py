@@ -81,7 +81,7 @@ class AppSplitButtonTests(unittest.TestCase):
             root.geometry("900x400+0+0")
             split = AppSplitButton(
                 root, text="Crop & Scale", command=lambda: None,
-                options_command=lambda: None,
+                options_command=lambda: None, variant="success",
             )
             split.pack(padx=20, pady=20)
             for mode in ("light_image", "dark_image"):
@@ -97,7 +97,11 @@ class AppSplitButtonTests(unittest.TestCase):
                         with self.subTest(scale=scale, width=width, state=state):
                             button = split.options_button
                             button.configure(state=state)
+                            split.action_button.configure(state=state)
                             root.update()
+                            fill_token = "success_button" if state == "normal" else "surface_subtle"
+                            for segment in (split.action_button, button):
+                                self.assertEqual(segment.cget("fg_color"), COLOR_PAIRS[fill_token])
                             label = button._image_label
                             icon_size = round(button._apply_widget_scaling(split.CHEVRON_SIZE))
                             self.assertEqual(
@@ -143,7 +147,9 @@ class AppSplitButtonTests(unittest.TestCase):
 
     def test_step1_uses_shared_split_button_component(self):
         source = inspect.getsource(Step1Frame._build_controls)
-        self.assertIn("AppSplitButton(", source)
+        split_start = source.index("self.crop_split_frame = AppSplitButton(")
+        split_end = source.index("self.crop_split_frame.grid(")
+        self.assertIn('variant="success"', source[split_start:split_end])
         self.assertIn("self.crop_split_frame.action_button", source)
         self.assertIn("self.crop_split_frame.options_button", source)
 
