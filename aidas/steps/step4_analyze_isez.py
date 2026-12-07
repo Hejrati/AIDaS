@@ -1938,7 +1938,8 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         measurements.pack(fill="x", padx=10, pady=(0, 5))
         for column, name in enumerate(RESULTS_HEADERS[1:]):
             measurements.columnconfigure(column, weight=1, uniform="step4_measurement")
-            ttk.Label(measurements, text=name, anchor="center", style="ProfileZoom.TLabel").grid(
+            label = "rrMCP/AR" if name == "Round" else name
+            ttk.Label(measurements, text=label, anchor="center", style="ProfileZoom.TLabel").grid(
                 row=0,
                 column=column,
                 sticky="ew",

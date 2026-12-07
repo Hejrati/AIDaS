@@ -127,7 +127,7 @@ class TutorialContentTests(unittest.TestCase):
             "Angle",
             "Circ.",
             "AR",
-            "Round",
+            "rrMCP/AR",
             "Solidity",
             "ROI_to_move_stck.tif",
             "MAX_Stack.tif",

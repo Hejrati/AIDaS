@@ -34,11 +34,13 @@ class Step4ProfileZoomCaptionTests(unittest.TestCase):
 
         self.root.deiconify()
         self.root.update()
+        preview_values = dict.fromkeys(RESULTS_HEADERS[1:], 1.0)
+        preview_values["Round"] = 0.625
         dialog = Step4ProfileZoomDialog(
             self.root, roi_index=0, roi_suffix="01",
             profile=np.sin(np.linspace(0, 10, 100)) + 2, start=20, end=70,
             source_folder="Nasal",
-            on_preview=lambda *_args, **_kwargs: {k: 1.0 for k in RESULTS_HEADERS[1:]},
+            on_preview=lambda *_args, **_kwargs: preview_values,
             on_apply=lambda *_args, **_kwargs: True,
             on_save=lambda *_args, **_kwargs: False,
             on_close=lambda *_args: None,
@@ -46,6 +48,11 @@ class Step4ProfileZoomCaptionTests(unittest.TestCase):
         self._settle_events()
         measurements = next(child for child in dialog.winfo_children() if isinstance(child, ttk.LabelFrame))
         self.assertEqual(measurements.cget("text"), "NASAL \u2014 Ellipse fitting measurements")
+        round_column = RESULTS_HEADERS[1:].index("Round")
+        heading, = measurements.grid_slaves(row=0, column=round_column)
+        value, = measurements.grid_slaves(row=1, column=round_column)
+        self.assertEqual(heading.cget("text"), "rrMCP/AR")
+        self.assertEqual(value.cget("text"), "0.625")
         self.assertEqual(dialog.title(), "ROI Profile Editor \u2014 NASAL \u2014 ROI 01")
         self.assertEqual(dialog._aidas_dialog_title_bar.title_label.cget("text"), dialog.title())
         label = next(text for text in dialog.ax.texts if text.get_text() == "NASAL")

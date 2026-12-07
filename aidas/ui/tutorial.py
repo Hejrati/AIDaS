@@ -229,7 +229,7 @@ TUTORIAL_PAGES: tuple[TutorialPage, ...] = (
         ),
         tips=(
             "Every ROI starts included. Use Exclude in the ROI table or enlarged editor, or uncheck the tile's box, to leave its rrMCP/AR Excel cell blank. Use Include or check the tile again to restore its previous edits.",
-            "Double-click a plot to inspect its profile and available Major, Minor, Angle, Circ., AR, Round, and Solidity measurements. Use Previous and Next or the Left and Right arrow keys to browse all ROIs, including those that need review. Zoomed manual edits use the exact samples you select.",
+            "Double-click a plot to inspect its profile and available Major, Minor, Angle, Circ., AR, rrMCP/AR, and Solidity measurements. Use Previous and Next or the Left and Right arrow keys to browse all ROIs, including those that need review. Zoomed manual edits use the exact samples you select.",
             "Use Apply changes to save corrections in a confirmed plot. Edits in the bottom profile can also confirm an ROI. Manual corrections are protected from late automatic detection results.",
             "The folder scanner also accepts legacy Results.xlsx or Results_org.xlsx as the measurement workbook when deciding that earlier work is complete.",
         ),
