@@ -141,6 +141,7 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                         assert frame.roi_table.item(iid, 'values')[0] == label
                     assert frame.roi_table.column('Major', 'width') < 70
                     assert frame.roi_table.column('roi', 'width') < 50
+                    assert frame.roi_table.heading('Round', 'text') == 'rrMCP/AR'
 
                     checked = frame._roi_checkbox_images['checked']
                     apply_appearance_mode('Dark', root=root, style=ttk.Style(root))

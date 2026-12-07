@@ -175,6 +175,7 @@ IMAGEJ_PLOT_BOX_ASPECT = (IMAGEJ_PLOT_BOX[3] - IMAGEJ_PLOT_BOX[1]) / (IMAGEJ_PLO
 # Column order and text match the ImageJ Results table produced by the macro's
 # "fit shape" measurement options and 3-decimal precision.
 RESULTS_HEADERS = list(STEP4_RESULTS_HEADERS)
+ROI_MEASUREMENT_LABELS = {"Round": "rrMCP/AR"}
 STEP4_LEGACY_RESULTS_FILENAMES = ("rr_MCPAR.xlsx", "Results.xlsx", "Results_org.xlsx")
 STEP4_OUTPUT_GROUPS = (
     ("MAX_Stack.tif",),
@@ -1938,7 +1939,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         measurements.pack(fill="x", padx=10, pady=(0, 5))
         for column, name in enumerate(RESULTS_HEADERS[1:]):
             measurements.columnconfigure(column, weight=1, uniform="step4_measurement")
-            label = "rrMCP/AR" if name == "Round" else name
+            label = ROI_MEASUREMENT_LABELS.get(name, name)
             ttk.Label(measurements, text=label, anchor="center", style="ProfileZoom.TLabel").grid(
                 row=0,
                 column=column,
@@ -3088,9 +3089,10 @@ class Step4Frame(SidebarStepFrame):
         self._roi_header_checkbox_state = "unchecked"
         self.roi_table.heading("roi", text="ROI")
         self.roi_table.column("roi", width=42, minwidth=38, stretch=False, anchor="center")
+        column_widths = {"Round": 76, "Solidity": 62}
         for column in RESULTS_HEADERS[1:]:
-            self.roi_table.heading(column, text=column)
-            width = 62 if column == "Solidity" else 54
+            self.roi_table.heading(column, text=ROI_MEASUREMENT_LABELS.get(column, column))
+            width = column_widths.get(column, 54)
             self.roi_table.column(column, width=width, minwidth=48, stretch=False, anchor="center")
         self.roi_table.grid(row=0, column=0, sticky="nsew")
         roi_yscroll.grid(row=0, column=1, sticky="ns")
