@@ -37,12 +37,21 @@ class Step4ProfileZoomCaptionTests(unittest.TestCase):
         dialog = Step4ProfileZoomDialog(
             self.root, roi_index=0, roi_suffix="01",
             profile=np.sin(np.linspace(0, 10, 100)) + 2, start=20, end=70,
+            source_folder="Nasal",
             on_preview=lambda *_args, **_kwargs: {k: 1.0 for k in RESULTS_HEADERS[1:]},
             on_apply=lambda *_args, **_kwargs: True,
             on_save=lambda *_args, **_kwargs: False,
             on_close=lambda *_args: None,
         )
         self._settle_events()
+        measurements = next(child for child in dialog.winfo_children() if isinstance(child, ttk.LabelFrame))
+        self.assertEqual(measurements.cget("text"), "NASAL \u2014 Ellipse fitting measurements")
+        self.assertEqual(dialog.title(), "ROI Profile Editor \u2014 NASAL \u2014 ROI 01")
+        self.assertEqual(dialog._aidas_dialog_title_bar.title_label.cget("text"), dialog.title())
+        label = next(text for text in dialog.ax.texts if text.get_text() == "NASAL")
+        self.assertIs(label.get_transform(), dialog.ax.transAxes)
+        self.assertLess(label.get_position()[0], 0.1)
+        self.assertGreater(label.get_position()[1], 0.9)
         unmapped = []
         dialog.bind("<Unmap>", lambda event: unmapped.append(event)
                     if event.widget is dialog else None, add="+")
@@ -90,6 +99,7 @@ class Step4ProfileZoomCaptionTests(unittest.TestCase):
         save = Mock(return_value=True)
         dialog = Step4ProfileZoomDialog(
             self.root, roi_index=0, roi_suffix="01", profile=profile, start=20, end=70,
+            source_folder="temporal",
             on_preview=lambda *_args, **_kwargs: {k: 1.0 for k in RESULTS_HEADERS[1:]},
             on_apply=apply, on_save=save, on_close=lambda *_args: None,
             navigation_indices=[0, 3, 5], on_navigate=navigate,
@@ -120,8 +130,11 @@ class Step4ProfileZoomCaptionTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(dialog.roi_index, 3)
         self.assertEqual(dialog.plot_number_label.cget("text"), "ROI 04")
-        self.assertEqual(dialog.title(), "ROI Profile Editor \u2014 ROI 04")
+        measurements = next(child for child in dialog.winfo_children() if isinstance(child, ttk.LabelFrame))
+        self.assertEqual(measurements.cget("text"), "TEMPORAL \u2014 Ellipse fitting measurements")
+        self.assertEqual(dialog.title(), "ROI Profile Editor \u2014 TEMPORAL \u2014 ROI 04")
         self.assertEqual(dialog._aidas_dialog_title_bar.title_label.cget("text"), dialog.title())
+        self.assertIn("TEMPORAL", [text.get_text() for text in dialog.ax.texts])
         self.assertIs(dialog.canvas, canvas)
         self.assertEqual(dialog.winfo_id(), window_id)
         dialog.next_plot_button.invoke()

@@ -273,6 +273,7 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     assert frame.excluded_rois == {'01', '03'}
                     assert frame.build_stacks_button.cget('text') == 'Build Stack (2/2 ready to build)'
                     assert frame.build_stacks_button.cget('state') == 'normal'
+                    assert frame.build_stacks_button.cget('fg_color') == COLOR_PAIRS['success_button']
                     assert frame._build_stack_tooltip.text == 'Build output stacks for every ready file.'
 
                     # Both real files are written on the worker, including

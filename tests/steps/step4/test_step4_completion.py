@@ -52,7 +52,7 @@ class Step4CompletionTests(unittest.TestCase):
         frame._update_build_stack_button_state()
 
         frame.build_stacks_button.configure.assert_called_with(text="Build Stack (1/1 ready to build)")
-        frame.build_stacks_button.set_variant.assert_called_once_with("primary")
+        frame.build_stacks_button.set_variant.assert_called_once_with("success")
         frame.build_stacks_button.state.assert_called_once_with(["!disabled"])
         frame.auto_detect_button.set_variant.assert_called_once_with("secondary")
 

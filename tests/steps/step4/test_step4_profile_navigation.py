@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -51,6 +52,7 @@ class Step4ProfileNavigationTests(unittest.TestCase):
 
     def test_opening_zoom_exposes_all_profiles_around_review_flags_and_gaps(self):
         frame = self._frame()
+        frame.current_path = Path("subject/temporal/_flat_LIGHT.hdr")
         frame.auto_detection_reviews = {"02": "Uncertain"}
         with (
             mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", side_effect=self._profile_for),
@@ -60,6 +62,7 @@ class Step4ProfileNavigationTests(unittest.TestCase):
             frame._open_profile_zoom(0)
 
         options = constructor.call_args.kwargs
+        self.assertEqual(options["source_folder"], "temporal")
         self.assertEqual(options["navigation_indices"], list(range(6)))
         self.assertEqual(options["on_navigate"], frame._navigate_profile_zoom)
         self.assertEqual(options["on_set_excluded"], frame._set_profile_zoom_exclusion)

@@ -1870,6 +1870,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         can_change_exclusion: bool = False,
         read_only: bool = False,
         on_set_excluded=None,
+        source_folder: str = "",
     ):
         super().__init__(owner)
         self.withdraw()
@@ -1897,6 +1898,9 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._navigation_indices = sorted(set(navigation_indices or [self.roi_index]))
         self._profile_drafts = {}
         self._roi_suffix = str(roi_suffix)
+        self._source_folder_label = (
+            source_folder.upper() if source_folder.casefold() in {"nasal", "temporal"} else source_folder
+        )
         self._closing = False
         self._drag_boundary = None
         self._drag_view = None
@@ -1904,7 +1908,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._set_profile_selection(start, end, saved_bounds, adjust_bounds, saved_adjust_bounds)
         self._actions_busy = False
 
-        self.title(f"ROI Profile Editor \u2014 ROI {roi_suffix}")
+        self._update_profile_title()
         try:
             self.transient(owner.winfo_toplevel())
         except tk.TclError:
@@ -1926,7 +1930,10 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         )
         self.instructions_label.pack(side="left", fill="x", expand=True)
 
-        measurements = ttk.LabelFrame(self, text="Ellipse fitting measurements", padding=(8, 4, 8, 7),
+        heading = "Ellipse fitting measurements"
+        if self._source_folder_label:
+            heading = f"{self._source_folder_label} \u2014 {heading}"
+        measurements = ttk.LabelFrame(self, text=heading, padding=(8, 4, 8, 7),
                                       style="ProfileZoom.TLabelframe")
         measurements.pack(fill="x", padx=10, pady=(0, 5))
         for column, name in enumerate(RESULTS_HEADERS[1:]):
@@ -2224,15 +2231,20 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self._pending_boundary_samples = draft["pending_boundary_samples"]
         self._drag_boundary = self._drag_view = self._context_window = None
         self.canvas.get_tk_widget().configure(cursor="")
-        title = f"ROI Profile Editor \u2014 ROI {roi_suffix}"
-        self.title(title)
-        title_bar = getattr(self, "_aidas_dialog_title_bar", None)
-        if title_bar is not None:
-            title_bar.set_title(title)
+        self._update_profile_title()
         self._draw_profile()
         self._refresh_measurements()
         self._update_review_controls()
         self._update_navigation()
+
+    def _update_profile_title(self) -> None:
+        title = " \u2014 ".join(filter(None, (
+            "ROI Profile Editor", self.__dict__.get("_source_folder_label"), f"ROI {self._roi_suffix}",
+        )))
+        self.title(title)
+        title_bar = getattr(self, "_aidas_dialog_title_bar", None)
+        if title_bar is not None:
+            title_bar.set_title(title)
 
     def _set_profile_selection(self, start, end, saved_bounds, adjust_bounds, saved_adjust_bounds) -> None:
         self._pending_boundary_samples = None
@@ -2346,6 +2358,15 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         palette["figure"] = COLORS.surface_elevated
         self.figure.set_facecolor(palette["figure"])
         self._refresh_plot_data()
+        folder_label = self.__dict__.get("_source_folder_label")
+        if folder_label:
+            self.ax.text(
+                0.015, 0.975, folder_label, transform=self.ax.transAxes,
+                ha="left", va="top", fontsize=10, weight="bold", color=palette["text"],
+                bbox={"boxstyle": "round,pad=0.25", "facecolor": palette["axes"],
+                      "edgecolor": palette["border"], "alpha": 0.95},
+                zorder=5,
+            )
         (self._boundary_curve,) = self.ax.plot(
             self._plot_data["x"],
             self._plot_data["y"],
@@ -6250,8 +6271,10 @@ class Step4Frame(SidebarStepFrame):
                 return
             self._stop_roi_review_pulse()
             has_foveola = len(self.rois) > AUTO_MANUAL_ONLY_ROI_INDEX
+            path = self.__dict__.get("current_path")
             self._profile_zoom_dialog = Step4ProfileZoomDialog(
                 self, **options,
+                source_folder=Path(path).parent.name.strip() if path is not None else "",
                 navigation_indices=list(range(len(self.rois))),
                 on_navigate=self._navigate_profile_zoom,
                 on_preview=self._profile_zoom_measurements,
@@ -6703,7 +6726,7 @@ class Step4Frame(SidebarStepFrame):
 
         build_button = getattr(self, "build_stacks_button", None)
         if build_button is not None:
-            build_button.set_variant("primary" if build_ready else "secondary")
+            build_button.set_variant("success" if build_ready else "secondary")
 
     def _update_build_stack_button_state(self) -> None:
         self._update_roi_exclusion_button_state()
