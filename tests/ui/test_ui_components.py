@@ -180,7 +180,8 @@ class ActionButtonConventionTests(unittest.TestCase):
 
         self.assertEqual(ACTION_ICON_SIZE, 20)
         self.assertIn('setdefault("compound", "left")', text_source)
-        self.assertIn("load_ctk_image(owner, filename, size=icon_size)", text_source)
+        for factory in (action_button, icon_action_button):
+            self.assertEqual(inspect.signature(factory).parameters["icon_size"].default, ACTION_ICON_SIZE)
         self.assertIn("button = AppButton(", text_source)
         self.assertIn('setdefault("width", CONTROLS.height_md)', icon_source)
         self.assertIn('setdefault("compound", "left")', icon_source)

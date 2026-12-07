@@ -3,7 +3,10 @@ from __future__ import annotations
 import tkinter as tk
 import unittest
 
+from PIL import ImageColor
+
 from aidas.steps.step2_annotate import Step2BatchSegmentationTable
+from aidas.ui.theme import COLORS
 
 
 class Step2ProcessedSelectionTests(unittest.TestCase):
@@ -63,9 +66,9 @@ class Step2ProcessedSelectionTests(unittest.TestCase):
 
         locked_image = self.table._checkbox_images["locked"]
         # Both arms of the gray check must be present; the old minus lacks them.
-        self.assertEqual(locked_image.get(6, 10), (156, 163, 175))
-        self.assertEqual(locked_image.get(11, 5), (156, 163, 175))
-        self.assertEqual(locked_image.get(5, 5), (229, 231, 235))
+        self.assertEqual(locked_image.get(6, 10), ImageColor.getrgb(COLORS.disabled_text))
+        self.assertEqual(locked_image.get(11, 5), ImageColor.getrgb(COLORS.disabled_text))
+        self.assertEqual(locked_image.get(5, 5), ImageColor.getrgb(COLORS.surface_subtle))
         for iid, row in zip(("0", "1", "2"), rows):
             with self.subTest(side=row["values"]["folder"]):
                 self.assertEqual(self.table.tree.item(iid, "image"), (str(locked_image),))
