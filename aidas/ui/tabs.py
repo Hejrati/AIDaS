@@ -7,7 +7,7 @@ import tkinter as tk
 from typing import TYPE_CHECKING, Callable
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw
+from aidas.ui.images import close_icon
 from aidas.ui.theme import COLOR_PAIRS, COLORS, CONTROLS, SHAPES, TYPOGRAPHY, resolve_color
 
 if TYPE_CHECKING:
@@ -165,7 +165,7 @@ class ClosableTabView(ctk.CTkFrame):
             size=TYPOGRAPHY.body_size + 1,
             weight=TYPOGRAPHY.semibold_weight,
         )
-        self._close_icon = self._create_close_icon()
+        self._close_icon = close_icon(self, size=self._CLOSE_ICON_SIZE)
         self._header_sync_after_id = None
         self._scroll_selected_after_id = None
         self._header_geometry = None
@@ -268,31 +268,6 @@ class ClosableTabView(ctk.CTkFrame):
         self._content.grid_rowconfigure(0, weight=1)
         self._content.grid_columnconfigure(0, weight=1)
         self._apply_aidas_theme()
-
-    @classmethod
-    def _create_close_icon(cls) -> ctk.CTkImage:
-        """Draw a symmetric X without the baseline padding of a font glyph."""
-
-        scale = 4
-        side = cls._CLOSE_ICON_SIZE * scale
-        inset = round(2.5 * scale)
-        far = side - inset - 1
-
-        def draw_icon(color):
-            icon = Image.new("RGBA", (side, side))
-            draw = ImageDraw.Draw(icon)
-            stroke = round(1.75 * scale)
-            draw.line((inset, inset, far, far), fill=color, width=stroke)
-            draw.line((inset, far, far, inset), fill=color, width=stroke)
-            return icon
-
-        icon = ctk.CTkImage(
-            light_image=draw_icon(COLOR_PAIRS["on_primary"][0]),
-            dark_image=draw_icon(COLOR_PAIRS["on_primary"][1]),
-            size=(cls._CLOSE_ICON_SIZE, cls._CLOSE_ICON_SIZE),
-        )
-        icon._aidas_monochrome_action = True
-        return icon
 
     def add(self, *, text: str = "", tooltip: str | None = None) -> ctk.CTkFrame:
         """Create a page with an independent full-path hover description."""

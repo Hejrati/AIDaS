@@ -1,7 +1,7 @@
 """DPI-aware images attached to their owning Tk interpreter."""
 
 import customtkinter as ctk
-from PIL import ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 
 class OwnedCTkImage(ctk.CTkImage):
@@ -29,3 +29,18 @@ class OwnedCTkImage(ctk.CTkImage):
                 self._dark_image.resize(scaled_size), master=self._aidas_image_master,
             )
         return self._scaled_dark_photo_images[scaled_size]
+
+
+def close_icon(master, *, size: int) -> OwnedCTkImage:
+    """Draw the tab and button X on a transparent background for theme tinting."""
+    side = size * 4
+    inset = round(side * 2.5 / 12)
+    far = side - inset - 1
+    stroke = max(1, round(side * 1.75 / 12))
+    image = Image.new("RGBA", (side, side))
+    draw = ImageDraw.Draw(image)
+    draw.line((inset, inset, far, far), fill="white", width=stroke)
+    draw.line((inset, far, far, inset), fill="white", width=stroke)
+    icon = OwnedCTkImage(master, light_image=image, dark_image=image, size=(size, size))
+    icon._aidas_monochrome_action = True
+    return icon

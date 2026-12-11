@@ -555,7 +555,7 @@ class Step3RScriptExecutionTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.assertEqual(lines, ["R error\n"])
 
-    def test_selection_forwards_the_selected_output_mode(self):
+    def test_selection_forwards_output_mode_and_excludes_processed_folders_from_r_jobs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             folders = [root / "folder-a", root / "folder-b"]
@@ -569,6 +569,8 @@ class Step3RScriptExecutionTests(unittest.TestCase):
             panel.table.selected_rows.return_value = [
                 {"folder": folder} for folder in folders
             ]
+            existing = root / "previously-flattened"
+            panel.rows = [*panel.table.selected_rows.return_value, {"folder": existing, "locked": True}]
             panel.step_frame = mock.Mock()
             panel.step_frame._selected_r_script_path.side_effect = [main_script, output_script]
             panel.step_frame._normalize_r_output_mode.side_effect = (
@@ -588,6 +590,7 @@ class Step3RScriptExecutionTests(unittest.TestCase):
                 main_script,
                 output_script,
                 output_mode="sequential",
+                existing_folders=(existing,),
             )
 
     def test_batch_coordinator_failure_still_releases_the_busy_lifecycle(self):

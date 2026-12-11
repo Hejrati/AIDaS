@@ -1,4 +1,4 @@
-"""Step 4 measurement metadata preserves values without decoding TIFF pixels."""
+"""Step 4 preserves the historical ImageJ measurement schema through compilation."""
 
 import json
 from pathlib import Path
@@ -9,13 +9,19 @@ from unittest import mock
 from openpyxl import Workbook, load_workbook
 from PIL import Image
 
+from aidas.services.step4_compiler import compile_step4_results, get_rrmcpar_values
 from aidas.services.step4_results import (
-    STEP4_RESULTS_HEADERS,
     encode_step4_measurements,
     has_step4_measurements,
     read_step4_measurements,
     write_step4_measurement_workbook,
 )
+
+
+# ImageJ's index header is one space. The rrMCP/AR display label corresponds to column G.
+IMAGEJ_HEADERS = (" ", "Major", "Minor", "Angle", "Circ.", "AR", "Round", "Solidity")
+ROI_A_VALUES = (228.364, 34.072, 71.276, .227, 6.702, .149, .939)
+ROI_B_VALUES = (130.295, 27.441, 58.563, .357, 4.748, .211, .978)
 
 
 class Step4ResultMetadataTests(unittest.TestCase):
@@ -24,8 +30,8 @@ class Step4ResultMetadataTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "ROI_to_move_stck.tif"
         self.measurements = [
-            dict(zip(STEP4_RESULTS_HEADERS[1:], (228.364, 34.072, 71.276, .227, 6.702, .149, .939))),
-            dict(zip(STEP4_RESULTS_HEADERS[1:], (130.295, 27.441, 58.563, .357, 4.748, .211, .978))),
+            dict(zip(IMAGEJ_HEADERS[1:], ROI_A_VALUES)),
+            dict(zip(IMAGEJ_HEADERS[1:], ROI_B_VALUES)),
         ]
 
     def _write(self, description=None):
@@ -38,22 +44,28 @@ class Step4ResultMetadataTests(unittest.TestCase):
         finally:
             image.close()
 
-    def test_measurements_round_trip_in_original_column_order(self):
-        encoded = encode_step4_measurements(self.measurements)
-        self.assertEqual(json.loads(encoded)["aidas_step4_measurements"]["version"], 1)
-        self._write(encoded)
-        expected = [
-            [index, *(row[name] for name in STEP4_RESULTS_HEADERS[1:])]
-            for index, row in enumerate(self.measurements, start=1)
-        ]
+    def _saved_metadata(self):
+        with Image.open(self.path) as stack:
+            return json.loads(stack.tag_v2[270])["aidas_step4_measurements"]
 
+    def test_measurements_round_trip_in_original_column_order(self):
+        self._write(encode_step4_measurements(self.measurements))
+        expected = [[1, *ROI_A_VALUES], [2, *ROI_B_VALUES]]
+
+        metadata = self._saved_metadata()
+        self.assertEqual(metadata["version"], 1)
+        self.assertEqual(metadata["columns"], list(IMAGEJ_HEADERS))
+        self.assertEqual(metadata["rows"], expected)
+        self.assertNotIn("excluded_rois", metadata)
         self.assertEqual(read_step4_measurements(self.path), expected)
         self.assertTrue(has_step4_measurements(self.path))
         # Windows cannot rename a TIFF that a reader left open.
         self.path.rename(self.path.with_name("moved.tif"))
 
     def test_reading_metadata_never_loads_the_plot_pixels(self):
-        self._write(encode_step4_measurements(self.measurements))
+        self._write(json.dumps({"aidas_step4_measurements": {
+            "version": 1, "columns": IMAGEJ_HEADERS, "rows": [[1, *ROI_A_VALUES]],
+        }}))
         with mock.patch.object(Image.Image, "load", side_effect=AssertionError("Decoded TIFF pixels")):
             self.assertEqual(read_step4_measurements(self.path)[0][6], .149)
 
@@ -71,6 +83,7 @@ class Step4ResultMetadataTests(unittest.TestCase):
             {"version": 2},
             {"version": True},
             {"columns": ["Round"]},
+            {"columns": [*IMAGEJ_HEADERS[:6], "rrMCP/AR", "Solidity"]},
             {"rows": []},
             {"rows": [[1, .149]]},
             {"rows": [[2, 228.364, 34.072, 71.276, .227, 6.702, .149, .939]]},
@@ -90,18 +103,18 @@ class Step4ResultMetadataTests(unittest.TestCase):
             encode_step4_measurements(self.measurements)
 
     def test_excluded_rows_round_trip_as_blanks_without_shifting_the_next_roi(self):
-        rows = [None, self.measurements[0], self.measurements[1], None]
-        encoded = encode_step4_measurements(rows, excluded_roi_indices=(1, 4))
-        metadata = json.loads(encoded)["aidas_step4_measurements"]
-        self.assertEqual(metadata["version"], 2)
-        self.assertEqual(metadata["excluded_rois"], [1, 4])
-        self._write(encoded)
+        rows = [None, self.measurements[0], None, self.measurements[1], None]
+        self._write(encode_step4_measurements(rows, excluded_roi_indices=(1, 3, 5)))
+        blanks = [None] * 7
+        expected = [[1, *blanks], [2, *ROI_A_VALUES], [3, *blanks], [4, *ROI_B_VALUES], [5, *blanks]]
 
-        decoded = read_step4_measurements(self.path)
-        self.assertEqual([row[0] for row in decoded], [1, 2, 3, 4])
-        self.assertEqual(decoded[0], [1] + [None] * 7)
-        self.assertEqual(decoded[3], [4] + [None] * 7)
-        self.assertEqual([row[6] for row in decoded], [None, .149, .211, None])
+        metadata = self._saved_metadata()
+        self.assertEqual(metadata["version"], 2)
+        self.assertEqual(metadata["columns"], list(IMAGEJ_HEADERS))
+        self.assertEqual(metadata["excluded_rois"], [1, 3, 5])
+        self.assertEqual(metadata["rows"], expected)
+        self.assertEqual(read_step4_measurements(self.path), expected)
+        self.assertEqual(get_rrmcpar_values(self.path), [None, .149, None, .211, None])
         self.assertTrue(has_step4_measurements(self.path))
 
     def test_exclusion_marker_overrides_original_numeric_measurements(self):
@@ -163,10 +176,7 @@ class Step4MeasurementWorkbookTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.path = self.directory / "rr_MCPAR.xlsx"
-        self.measurement = dict(zip(
-            STEP4_RESULTS_HEADERS[1:],
-            (228.364, 34.072, 71.276, .227, 6.702, .149, .939),
-        ))
+        self.measurement = dict(zip(IMAGEJ_HEADERS[1:], ROI_A_VALUES))
 
     def _read(self):
         workbook = load_workbook(self.path, read_only=True, data_only=True)
@@ -180,32 +190,82 @@ class Step4MeasurementWorkbookTests(unittest.TestCase):
         self.assertEqual(list(self.directory.iterdir()), [self.path])
 
     def test_restores_historical_layout_and_exact_tiff_measurements(self):
-        precise = {name: value / 7 for name, value in self.measurement.items()}
+        precise = {name: self.measurement[name] / 7 for name in reversed(self.measurement)}
         rows = [self.measurement, precise]
-        encoded_rows = json.loads(encode_step4_measurements(rows))["aidas_step4_measurements"]["rows"]
+        expected = [(1, *ROI_A_VALUES), (2, *(value / 7 for value in ROI_A_VALUES))]
 
         write_step4_measurement_workbook(self.path, rows)
 
-        self.assertEqual(self._read(), [STEP4_RESULTS_HEADERS, *(tuple(row) for row in encoded_rows)])
-        self.assertEqual(self._read()[1][6], self.measurement["Round"])
+        self.assertEqual(self._read(), [IMAGEJ_HEADERS, *expected])
+        encoded_rows = json.loads(encode_step4_measurements(rows))["aidas_step4_measurements"]["rows"]
+        self.assertEqual(encoded_rows, [list(row) for row in expected])
         self._assert_only_output_remains()
         # No writer or reader may retain a Windows handle to the final file.
         self.path.rename(self.directory / "renamed.xlsx")
 
     def test_excluded_first_middle_and_foveola_slots_stay_in_place(self):
-        rows = [dict(self.measurement) for _ in range(21)]
-        for index in (0, 9, 20):
-            rows[index] = None
+        rows = [{**self.measurement, "Round": index / 100} for index in range(1, 22)]
+        excluded = (1, 10, 21)
+        for index in excluded:
+            rows[index - 1] = None
 
-        write_step4_measurement_workbook(self.path, rows, excluded_roi_indices=(1, 10, 21))
+        write_step4_measurement_workbook(self.path, rows, excluded_roi_indices=excluded)
 
         saved = self._read()
+        self.assertEqual(saved[0], IMAGEJ_HEADERS)
         self.assertEqual(len(saved), 22)
         self.assertEqual([row[0] for row in saved[1:]], list(range(1, 22)))
-        for index in (1, 10, 21):
+        for index in excluded:
             self.assertEqual(saved[index], (index, *([None] * 7)))
-        for index in (2, 9, 11, 20):
-            self.assertEqual(saved[index][6], self.measurement["Round"])
+        expected_round = [None if i in excluded else i / 100 for i in range(1, 22)]
+        self.assertEqual([row[6] for row in saved[1:]], expected_round)
+        self.assertEqual(get_rrmcpar_values(self.path), expected_round)
+
+    def test_compiler_reads_historical_round_values_from_tiff_and_workbook_by_roi(self):
+        subject = self.directory / "Control" / "Subject_1"
+        nasal, temporal = subject / "nasal", subject / "temporal"
+        nasal.mkdir(parents=True)
+        temporal.mkdir()
+        roi_numbers = range(1, 22)
+        nasal_excluded, temporal_excluded = (1, 10, 21), (2, 11, 21)
+
+        # Author both inputs independently of the current Step 4 writers.
+        # A v2 exclusion marker also masks numeric values left in an old stack.
+        record = {
+            "version": 2, "columns": IMAGEJ_HEADERS, "excluded_rois": nasal_excluded,
+            "rows": [[i, 120, 60, 30, .42, 2, i / 100, .93] for i in roi_numbers],
+        }
+        with Image.new("L", (2, 2)) as image:
+            image.save(nasal / "ROI_to_move_stck.tif", tiffinfo={
+                270: json.dumps({"aidas_step4_measurements": record}),
+            })
+        source = Workbook()
+        try:
+            sheet = source.active
+            sheet.title = "in"
+            sheet.append(IMAGEJ_HEADERS)
+            for i in roi_numbers:
+                if i in temporal_excluded:
+                    sheet.append((i,))
+                else:
+                    sheet.append((i, 72, 12, 45, .3, 6, (i - 1) / 100, .86))
+            source.save(temporal / "rr_MCPAR.xlsx")
+        finally:
+            source.close()
+
+        output = self.directory / "compiled.xlsx"
+        compile_step4_results(self.directory, output)
+        workbook = load_workbook(output, read_only=True, data_only=True)
+        try:
+            rows = list(workbook["rrMCP-AR"].values)
+        finally:
+            workbook.close()
+        self.assertEqual(rows[1], ("ID", "Row", "Nasal", "Temporal"))
+        self.assertEqual([row[1:] for row in rows[2:]], [
+            (i, None if i in nasal_excluded else i / 100,
+             None if i in temporal_excluded else (i - 1) / 100)
+            for i in roi_numbers
+        ])
 
     def test_excluded_existing_measurements_are_omitted_and_all_excluded_is_valid(self):
         for rows in ([dict(self.measurement) for _ in range(21)], [None] * 21):
@@ -213,7 +273,7 @@ class Step4MeasurementWorkbookTests(unittest.TestCase):
                 write_step4_measurement_workbook(self.path, rows, excluded_roi_indices=range(1, 22))
                 self.assertEqual(
                     self._read(),
-                    [STEP4_RESULTS_HEADERS, *((index, *([None] * 7)) for index in range(1, 22))],
+                    [IMAGEJ_HEADERS, *((index, *([None] * 7)) for index in range(1, 22))],
                 )
                 self._assert_only_output_remains()
 
@@ -223,7 +283,7 @@ class Step4MeasurementWorkbookTests(unittest.TestCase):
 
         write_step4_measurement_workbook(self.path, [changed])
 
-        self.assertEqual(self._read(), [STEP4_RESULTS_HEADERS, (1, *changed.values())])
+        self.assertEqual(self._read(), [IMAGEJ_HEADERS, (1, *changed.values())])
         self._assert_only_output_remains()
 
     def test_failed_serialization_preserves_old_file_closes_writer_and_removes_temporary(self):

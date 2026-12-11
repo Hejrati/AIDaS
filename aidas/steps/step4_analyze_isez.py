@@ -66,6 +66,7 @@ from aidas.services.step4_results import (
 )
 from aidas.ui.batch_selection import BatchSelectionMixin, make_table_checkbox_images
 from aidas.ui.components import AppButton, AppRunButton
+from aidas.ui.images import close_icon
 from aidas.ui.tabs import ClosableTabView
 from aidas.ui.theme import COLOR_PAIRS, COLORS
 from aidas.ui.title_bar import install_dialog_title_bar
@@ -752,12 +753,10 @@ def apply_profile_detection_consistency(
     minimum_tolerance: float = AUTO_CONSISTENCY_MIN_TOLERANCE,
     reference: list[ProfileBoundaryDetection] | None = None,
 ) -> list[ProfileBoundaryDetection]:
-    """Reject boundary outliers using robust agreement and sample tolerance."""
+    """Check for boundary outliers when at least three accepted references exist."""
 
-    if reference is None:
-        reference = [item for item in detections if item.accepted]
-        if len(reference) < 3:
-            reference = detections
+    candidates = detections if reference is None else reference
+    reference = [item for item in candidates if item.accepted]
     if len(reference) < 3:
         return list(detections)
     starts = np.asarray([item.start for item in reference], dtype=np.float64)
@@ -1838,6 +1837,35 @@ class Step4BatchROISelectionPanel(ttk.Frame):
         self.step_frame._close_batch_roi_panel(restore_previous=True)
 
 
+def _cancel_tk_plot_jobs(canvas) -> None:
+    widget = canvas.get_tk_widget()
+    for name in ("_idle_draw_id", "_event_loop_id"):
+        job = getattr(canvas, name, None)
+        if job is not None:
+            try:
+                widget.after_cancel(job)
+            except tk.TclError:
+                pass
+            setattr(canvas, name, None)
+
+
+def _load_roi_inclusion_icons(owner):
+    return {
+        "Include": load_ctk_image(owner, "flat-color-icons--checkmark.png"),
+        "Exclude": load_ctk_image(owner, "flat-color-icons--cancel.png"),
+    }
+
+
+def _update_roi_inclusion_button(button, icons, *, excluded: bool, enabled: bool) -> None:
+    text = "Include" if excluded else "Exclude"
+    state = "normal" if enabled else "disabled"
+    if button.cget("text") != text:
+        button.set_variant("primary" if excluded else "exclude")
+        button.configure(text=text, image=icons[text], state=state)
+    elif button.cget("state") != state:
+        button.configure(state=state)
+
+
 class Step4ProfileZoomDialog(ctk.CTkToplevel):
     """Focused profile editor for browsing and reviewing an OCT image's ROIs."""
 
@@ -1970,53 +1998,41 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             style="ProfileZoom.TLabel",
         )
         self.plot_number_label.pack(side="left", padx=12)
+        self._forward_icon = load_ctk_image(self, "flat-color-icons--right.png", size=20)
         self.next_plot_button = AppButton(
             navigation, text="Next", width=112, variant="primary",
             raised=True,
-            image=load_ctk_image(self, "flat-color-icons--right.png", size=20),
-            compound="left", anchor="center",
+            image=self._forward_icon, compound="right", anchor="center",
             bg_color=COLOR_PAIRS["surface_elevated"],
             command=lambda: self._navigate_profile(1),
         )
         self.next_plot_button.pack(side="left")
-        self.exclusion_button = action_button(
-            footer, self, "Include" if excluded else "Exclude", self._toggle_exclusion, None,
-            width=104, bg_color=COLOR_PAIRS["surface_elevated"],
-            tooltip="Include or exclude this ROI from Excel. Its measurements are kept.",
-        )
-        self.exclusion_button.pack(side="left")
         actions = ttk.Frame(footer, style="ProfileZoom.TFrame")
-        actions.pack(side="right")
-        self.cancel_button = AppButton(
-            actions,
-            anchor="center",
-            bg_color=COLOR_PAIRS["surface_elevated"],
-            text="Cancel",
-            variant="danger",
-            command=self.close,
-            width=104,
+        actions.pack(anchor="e")
+        self._roi_inclusion_icons = _load_roi_inclusion_icons(self)
+        self.exclusion_button = action_button(
+            actions, self, "Exclude", self._toggle_exclusion, None,
+            variant="exclude", image=self._roi_inclusion_icons["Exclude"],
+            width=112, bg_color=COLOR_PAIRS["surface_elevated"],
+            tooltip="Exclude leaves this ROI blank in Excel. Choose Include to restore it.",
         )
-        self.cancel_button.pack(side="right")
-        self.apply_button = AppButton(
-            actions,
-            anchor="center",
-            bg_color=COLOR_PAIRS["surface_elevated"],
-            text="Apply",
-            variant="primary",
-            command=self._apply,
-            width=112,
+        self.exclusion_button.grid(row=0, column=0, padx=(0, 6))
+        self.save_button = action_button(
+            actions, self, "Save and Exit", self._save, None,
+            image=load_ctk_image(self, "ic--baseline-save.png"),
+            variant="success", width=132, bg_color=COLOR_PAIRS["surface_elevated"],
         )
-        self.apply_button.pack(side="right", padx=(0, 6))
-        self.save_button = AppButton(
-            actions,
-            anchor="center",
-            bg_color=COLOR_PAIRS["surface_elevated"],
-            text="Save and Exit",
-            variant="success",
-            command=self._save,
-            width=132,
+        self.save_button.grid(row=0, column=1, padx=(0, 6))
+        self.apply_button = action_button(
+            actions, self, "Apply", self._apply, None,
+            variant="primary", width=112, bg_color=COLOR_PAIRS["surface_elevated"],
         )
-        self.save_button.pack(side="right", padx=(0, 6))
+        self._cancel_icon = close_icon(self, size=18)
+        self.cancel_button = action_button(
+            actions, self, "Cancel", self.close, None, variant="danger", image=self._cancel_icon,
+            width=104, bg_color=COLOR_PAIRS["surface_elevated"],
+        )
+        self.cancel_button.grid(row=0, column=3)
         self._update_review_controls()
         self._update_action_states()
 
@@ -2043,10 +2059,12 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self.after_idle(self._focus_window)
 
     def _bind_profile_navigation_keys(self) -> None:
-        """Handle arrows once, before canvas or child-control key bindings."""
+        """Handle editor shortcuts before canvas or child-control key bindings."""
         self._profile_navigation_key_tag = f"AIDaSProfileNavigation{self._w}"
         for sequence in ("<Left>", "<Right>"):
             self.bind_class(self._profile_navigation_key_tag, sequence, self._on_profile_navigation_key)
+        for sequence in ("<Return>", "<space>"):
+            self.bind_class(self._profile_navigation_key_tag, sequence, self._on_plot_include_key)
 
         def visit(widget):
             if widget is not self and isinstance(widget, tk.Toplevel):
@@ -2061,8 +2079,17 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._navigate_profile(1 if event.keysym == "Right" else -1)
         return "break"
 
+    def _on_plot_include_key(self, event) -> str | None:
+        if self._excluded and event.widget is self.canvas.get_tk_widget() and self._allows_exclusion_changes():
+            self._toggle_exclusion()
+            return "break"
+        return None
+
     def destroy(self) -> None:
         self._closing = True
+        canvas = self.__dict__.get("canvas")
+        if canvas is not None:
+            _cancel_tk_plot_jobs(canvas)
         for name in ("_navigation_load_after_id", "_navigation_release_after_id"):
             job = self.__dict__.pop(name, None)
             if job is not None:
@@ -2073,7 +2100,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._release_navigation_feedback()
         tag = self.__dict__.pop("_profile_navigation_key_tag", None)
         if tag is not None:
-            for sequence in ("<Left>", "<Right>"):
+            for sequence in ("<Left>", "<Right>", "<Return>", "<space>"):
                 try:
                     self.unbind_class(tag, sequence)
                 except tk.TclError:
@@ -2096,12 +2123,15 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 and self.__dict__.get("_on_foveola_callback") is not None
                 and self.roi_index == self.__dict__.get("_foveola_after_index")
             )
-            button.configure(
-                text="Now do foveola" if foveola_action else "Cancel",
-                command=self._continue_to_foveola if foveola_action else self.close,
-                width=156 if foveola_action else 104,
-            )
-            button.set_variant("success" if foveola_action else "danger")
+            text = "Now do foveola" if foveola_action else "Cancel"
+            if button.cget("text") != text:
+                button.set_variant("success" if foveola_action else "danger")
+                button.configure(
+                    text=text, command=self._continue_to_foveola if foveola_action else self.close,
+                    width=156 if foveola_action else 104,
+                    image=self._forward_icon if foveola_action else self._cancel_icon,
+                    compound="right" if foveola_action else "left",
+                )
             button.state(["disabled"] if self._actions_busy else ["!disabled"])
 
     def _continue_to_foveola(self) -> None:
@@ -2272,7 +2302,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         samples = self._pending_boundary_samples
         if self._excluded:
             instructions = "Excluded from Excel."
-            if self._can_change_exclusion:
+            if self._allows_exclusion_changes():
                 instructions += " Include this ROI to edit its boundaries."
         elif self._read_only:
             instructions = "This plot was omitted from the saved stack."
@@ -2303,22 +2333,26 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 text="Confirm and Next" if self._can_confirm_and_advance() else "Confirm and Close",
                 width=164,
             )
-            self.apply_button.pack_forget()
+            self.apply_button.grid_forget()
         else:
             self.save_button.configure(text="Save and Exit", width=132)
-            if not self.apply_button.winfo_manager():
-                self.apply_button.pack(side="right", padx=(0, 6), before=self.save_button)
-        self.exclusion_button.configure(text="Include" if self._excluded else "Exclude")
+            self.apply_button.grid(row=0, column=2, padx=(0, 6))
+
+    def _allows_exclusion_changes(self) -> bool:
+        return (
+            self._can_change_exclusion and not self._read_only
+            and self._on_set_excluded_callback is not None
+        )
 
     def _toggle_exclusion(self) -> None:
-        if self._closing or self._actions_busy or not self._can_change_exclusion:
+        if self._closing or self._actions_busy or not self._allows_exclusion_changes():
             return
-        callback = self._on_set_excluded_callback
-        if callback is None:
-            return
-        self._excluded = callback(self.roi_index, not self._excluded)
+        self._excluded = self._on_set_excluded_callback(self.roi_index, not self._excluded)
         if not self._closing:
             self._drag_boundary = self._drag_view = None
+            self._update_exclusion_overlay()
+            self.canvas.get_tk_widget().configure(cursor="")
+            self.canvas.draw_idle()
             self._update_review_controls()
             self._update_action_states()
 
@@ -2355,6 +2389,8 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         return "nan" if not np.isfinite(value) else f"{value:.4f}"
 
     def _draw_profile(self) -> None:
+        from matplotlib.patches import Rectangle
+
         self.ax.clear()
         palette = _theme_matplotlib_figure(self.figure, self.ax)
         palette["figure"] = COLORS.surface_elevated
@@ -2367,7 +2403,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 ha="left", va="top", fontsize=10, weight="bold", color=palette["text"],
                 bbox={"boxstyle": "round,pad=0.25", "facecolor": palette["axes"],
                       "edgecolor": palette["border"], "alpha": 0.95},
-                zorder=5,
+                zorder=9,
             )
         (self._boundary_curve,) = self.ax.plot(
             self._plot_data["x"],
@@ -2464,11 +2500,33 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             legend.get_frame().set_edgecolor(palette["border"])
             for label in legend.get_texts():
                 label.set_color(palette["text"])
+        self._exclusion_shade = self.ax.add_artist(Rectangle(
+            (0, 0), 1, 1, transform=self.ax.transAxes, facecolor=palette["axes"],
+            edgecolor="none", alpha=0.78, zorder=7,
+        ))
+        self._exclusion_title = self.ax.text(
+            0.5, 0.5, "Excluded", transform=self.ax.transAxes, ha="center", va="center",
+            fontsize=30, weight="bold", color=palette["text"], zorder=8,
+        )
+        self._include_hint = self.ax.annotate(
+            "Click the plot to include this ROI", xy=(0.5, 0.5), xycoords="axes fraction",
+            xytext=(0, -22), textcoords="offset points", ha="center", va="top",
+            fontsize=11, color=palette["text"], zorder=8,
+        )
+        self._update_exclusion_overlay()
         try:
             self.canvas.get_tk_widget().configure(background=palette["figure"], highlightthickness=0)
         except tk.TclError:
             pass
         self.canvas.draw()
+
+    def _update_exclusion_overlay(self) -> None:
+        excluded = self.__dict__.get("_excluded", False)
+        self._exclusion_shade.set_visible(excluded)
+        self._exclusion_title.set_visible(excluded)
+        self._include_hint.set_visible(excluded and self._allows_exclusion_changes())
+        if excluded:
+            self._set_crosshair_visible(False)
 
     def _apply_aidas_theme(self) -> None:
         """Keep the editor body distinct from the shared window caption."""
@@ -2622,6 +2680,10 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
     def _on_motion(self, event) -> None:
         if self._actions_busy or self._closing:
             return
+        if self.__dict__.get("_excluded", False):
+            cursor = "hand2" if event.inaxes is self.ax and self._allows_exclusion_changes() else ""
+            self.canvas.get_tk_widget().configure(cursor=cursor)
+            return
         if self._drag_boundary is not None:
             if event.inaxes is not self.ax or event.xdata is None:
                 return
@@ -2664,7 +2726,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self.canvas.draw_idle()
 
     def _on_axes_leave(self, _event) -> None:
-        if self._drag_boundary is not None:
+        if self._closing or self._drag_boundary is not None:
             return
         self._set_crosshair_visible(False)
         try:
@@ -2732,11 +2794,21 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
             self._refresh_measurements()
 
     def _on_press(self, event) -> None:
-        if self._actions_busy or self._closing or not self._can_edit_profile():
+        if self._actions_busy or self._closing:
             return
         if getattr(event, "button", None) != 1:
             return
         if event.inaxes is not self.ax or event.xdata is None:
+            return
+        restored_roi = self.__dict__.pop("_plot_restored_roi", None)
+        if getattr(event, "dblclick", False) and restored_roi == self.roi_index:
+            return
+        if self.__dict__.get("_excluded", False):
+            self._toggle_exclusion()
+            if not self._excluded:
+                self._plot_restored_roi = self.roi_index
+            return
+        if not self._can_edit_profile():
             return
         samples = self.__dict__.get("_pending_boundary_samples")
         if samples is not None:
@@ -2819,12 +2891,10 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self.apply_button.state(["disabled"] if self.__dict__.get("_review_required", False) else state)
         exclusion_button = self.__dict__.get("exclusion_button")
         if exclusion_button is not None:
-            enabled = (
-                self._can_change_exclusion
-                and self._on_set_excluded_callback is not None
-                and not self._actions_busy
+            enabled = self._allows_exclusion_changes() and not self._actions_busy
+            _update_roi_inclusion_button(
+                exclusion_button, self._roi_inclusion_icons, excluded=self._excluded, enabled=enabled,
             )
-            exclusion_button.state(["!disabled"] if enabled else ["disabled"])
         if hasattr(self, "previous_plot_button"):
             self._update_navigation()
 
@@ -3129,10 +3199,7 @@ class Step4Frame(SidebarStepFrame):
             sticky="ew",
             padx=(0, LAYOUT.space_xs // 2),
         )
-        self._roi_inclusion_icons = {
-            "Include": load_ctk_image(self, "flat-color-icons--checkmark.png", tint=COLOR_PAIRS["on_primary"]),
-            "Exclude": load_ctk_image(self, "flat-color-icons--cancel.png", tint=COLOR_PAIRS["on_primary"]),
-        }
+        self._roi_inclusion_icons = _load_roi_inclusion_icons(self)
         self.roi_exclusion_button = action_button(
             nav,
             self,
@@ -3140,9 +3207,8 @@ class Step4Frame(SidebarStepFrame):
             lambda: self._toggle_roi_exclusion(self.current_roi_idx),
             None,
             tooltip="Include or exclude the selected ROI. Excluded measurements are left blank in Excel.",
-            variant="warning",
+            variant="exclude",
             image=self._roi_inclusion_icons["Exclude"],
-            preserve_icon_colors=True,
             state="disabled",
         )
         self.roi_exclusion_button.grid(
@@ -3158,6 +3224,7 @@ class Step4Frame(SidebarStepFrame):
             lambda: self._move_roi(1),
             "next",
             variant="secondary",
+            compound="right",
             icon_tint=COLOR_PAIRS["link"],
             **navigation_colors,
         )
@@ -3670,6 +3737,10 @@ class Step4Frame(SidebarStepFrame):
                 self._roi_review_handoff_after_id = self.after(self.BACKGROUND_POLL_MS, advance)
                 return
 
+            dialog = values.get("_profile_zoom_dialog")
+            if dialog is not None and self._is_roi_excluded(self.current_roi_idx):
+                self._deferred_exclusion_handoff = dialog
+                return
             target = self._next_roi_review_tab()
             if target is not None:
                 self._close_profile_zoom()
@@ -3719,6 +3790,7 @@ class Step4Frame(SidebarStepFrame):
         """Detach pending work before changing or resetting the active file."""
 
         self._stop_roi_review_pulse(redraw=redraw and not self.__dict__.get("_step4_destroying", False))
+        self.__dict__.pop("_deferred_exclusion_handoff", None)
         self._roi_context_generation = getattr(self, "_roi_context_generation", 0) + 1
         batch_building = getattr(self, "_batch_stack_cancel", None) is not None
         jobs = ["_auto_save_after_id", "_auto_detection_after_id", "_roi_review_handoff_after_id"]
@@ -3751,15 +3823,8 @@ class Step4Frame(SidebarStepFrame):
         """Release a discarded plot and its pending Tk/Matplotlib callbacks."""
 
         if canvas is not None:
+            _cancel_tk_plot_jobs(canvas)
             widget = canvas.get_tk_widget()
-            for name in ("_idle_draw_id", "_event_loop_id"):
-                job = getattr(canvas, name, None)
-                if job is not None:
-                    try:
-                        widget.after_cancel(job)
-                    except tk.TclError:
-                        pass
-                    setattr(canvas, name, None)
             if figure is not None:
                 for callbacks in tuple(canvas.callbacks.callbacks.values()):
                     for callback_id in tuple(callbacks):
@@ -6229,12 +6294,14 @@ class Step4Frame(SidebarStepFrame):
         if self._profile_zoom_dialog is not dialog:
             return
         self._profile_zoom_dialog = None
+        self._resume_exclusion_handoff(dialog)
         if self.__dict__.get("_roi_review_handoff_after_id") is not None:
             return
         self._start_roi_review_pulse()
 
     def _close_profile_zoom(self) -> None:
         dialog = getattr(self, "_profile_zoom_dialog", None)
+        self.__dict__.pop("_deferred_exclusion_handoff", None)
         if dialog is None:
             return
         self._profile_zoom_dialog = None
@@ -6383,6 +6450,10 @@ class Step4Frame(SidebarStepFrame):
             return self._set_roi_exclusion(index, excluded, close_zoom=False)
         return 0 <= index < len(self.rois) and self._is_roi_excluded(index)
 
+    def _resume_exclusion_handoff(self, dialog) -> None:
+        if dialog is not None and self.__dict__.pop("_deferred_exclusion_handoff", None) is dialog:
+            self._queue_completed_roi_handoff()
+
     def _navigate_profile_zoom(self, index: int) -> dict | None:
         """Select an available ROI without closing its editor or saving edits."""
         options = self._profile_zoom_options(index)
@@ -6394,6 +6465,7 @@ class Step4Frame(SidebarStepFrame):
         self._load_current_roi_clicks()
         self._select_roi_in_list()
         self._render_current_roi()
+        self._resume_exclusion_handoff(self.__dict__.get("_profile_zoom_dialog"))
         return options
 
     def _profile_zoom_measurements(
@@ -6597,13 +6669,11 @@ class Step4Frame(SidebarStepFrame):
             return
         index = self.current_roi_idx
         valid = 0 <= index < len(self.rois)
-        text = "Include" if valid and self._is_roi_excluded(index) else "Exclude"
-        state = "normal" if valid and self._can_change_roi_exclusion() else "disabled"
-        if button.cget("text") != text:
-            button.set_variant("primary" if text == "Include" else "warning")
-            button.configure(text=text, image=self._roi_inclusion_icons[text], state=state)
-        elif button.cget("state") != state:
-            button.configure(state=state)
+        _update_roi_inclusion_button(
+            button, self._roi_inclusion_icons,
+            excluded=valid and self._is_roi_excluded(index),
+            enabled=valid and self._can_change_roi_exclusion(),
+        )
 
     def _can_change_roi_exclusion(self) -> bool:
         return (
@@ -6962,18 +7032,17 @@ class Step4Frame(SidebarStepFrame):
                 work_done += 1
                 report_progress(work_done)
 
-        ordered_indexes = sorted(detections_by_index)
-        consistent = apply_profile_detection_consistency(
-            [detections_by_index[index] for index in ordered_indexes],
-            minimum_tolerance=tolerance,
-        )
-        detections_by_index = dict(zip(ordered_indexes, consistent))
         rejections = {
             index: _auto_boundary_rejection(profiles_by_index[index], detection)
             for index, detection in detections_by_index.items()
         }
-        reference = [detection for index, detection in detections_by_index.items()
-                     if detection.accepted and rejections[index] is None]
+        usable_indexes = [index for index, reason in rejections.items() if reason is None]
+        consistent = apply_profile_detection_consistency(
+            [detections_by_index[index] for index in usable_indexes],
+            minimum_tolerance=tolerance,
+        )
+        detections_by_index.update(zip(usable_indexes, consistent))
+        reference = [detection for detection in consistent if detection.accepted]
 
         completed: dict[str, ISezResult] = {}
         reviews: dict[str, ProfileBoundaryDetection | str] = {}

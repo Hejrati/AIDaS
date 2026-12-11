@@ -184,6 +184,37 @@ class Step4ImageNavigationTests(unittest.TestCase):
         frame.after_idle.assert_not_called()
         self.assertEqual(frame.batch_roi_notebook.selections, [])
 
+    def test_last_excluded_plot_remains_available_until_review_leaves_it(self):
+        for action in ("close", "next", "restore"):
+            with self.subTest(action=action):
+                frame = self._review_frame("a/nasal", "a/temporal", suffixes=("01", "02"))
+                frame.excluded_rois.add("01")
+                frame.auto_detection_reviews["01"] = "Check boundaries"
+                frame.completed["02"] = object()
+                dialog = frame._profile_zoom_dialog = object()
+                frame._start_roi_review_pulse = mock.Mock()
+
+                frame._queue_completed_roi_handoff()
+                frame.after_idle.call_args.args[0]()
+                frame._close_profile_zoom.assert_not_called()
+                self.assertEqual(frame.batch_roi_notebook.selections, [])
+                frame.after_idle.reset_mock()
+                if action == "next":
+                    frame._profile_zoom_options = mock.Mock(return_value={"profile": object()})
+                    frame._remember_current_roi_clicks = frame._load_current_roi_clicks = mock.Mock()
+                    frame._navigate_profile_zoom(1)
+                else:
+                    if action == "restore":
+                        frame.excluded_rois.clear()
+                    frame._profile_zoom_closed(dialog)
+                if action == "restore":
+                    frame.after_idle.assert_not_called()
+                    frame._start_roi_review_pulse.assert_called_once_with()
+                else:
+                    frame.after_idle.assert_called_once()
+                    frame.after_idle.call_args.args[0]()
+                    self.assertEqual(frame.batch_roi_notebook.selections, ["tab-1"])
+
     def test_excluding_final_temporal_foveola_does_not_build_automatically(self):
         frame = self._review_frame("subject/temporal")
         frame.excluded_rois.add("fovea")

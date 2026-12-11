@@ -249,6 +249,12 @@ class AppButton(ctk.CTkButton):
                 "text_color": COLOR_PAIRS["on_primary"],
                 "border_color": COLOR_PAIRS["warning"],
             },
+            "exclude": {
+                "fg_color": COLOR_PAIRS["exclude"],
+                "hover_color": COLOR_PAIRS["exclude_hover"],
+                "text_color": COLOR_PAIRS["on_primary"],
+                "border_color": COLOR_PAIRS["exclude"],
+            },
             "ghost": {
                 "fg_color": "transparent",
                 "hover_color": COLOR_PAIRS["primary_soft"],
@@ -341,7 +347,7 @@ class AppButton(ctk.CTkButton):
         if state != "disabled" and getattr(self, "_preserve_icon_colors", False):
             return source
         if not isinstance(source, ctk.CTkImage) or not (
-            self._variant in {"primary", "success", "danger"}
+            self._variant in {"primary", "success", "danger", "exclude"}
             or getattr(source, "_aidas_monochrome_action", False)
             or getattr(self, "_preserve_icon_colors", False)
         ):

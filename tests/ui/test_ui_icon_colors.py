@@ -32,6 +32,15 @@ def _contrast(foreground, background):
 
 
 class UIIconColorTests(unittest.TestCase):
+    def test_exclude_has_a_distinct_readable_fill_in_every_palette(self):
+        for palette in (MODERN_COLOR_PAIRS, CLASSIC_COLOR_PAIRS):
+            for index in (0, 1):
+                for token in ("exclude", "exclude_hover"):
+                    fill = palette[token][index]
+                    self.assertNotIn(fill, (palette["warning"][index], palette["warning_soft"][index]))
+                    self.assertGreaterEqual(_contrast(palette["on_primary"][index], fill), 4.5)
+                    self.assertGreaterEqual(_contrast(palette["surface_elevated"][index], fill), 3.0)
+
     def test_success_button_palette_is_uniform_across_interfaces_and_appearances(self):
         for token in ("success_button", "success_hover", "on_success_button"):
             with self.subTest(token=token):

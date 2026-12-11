@@ -49,6 +49,21 @@ def _detection(start: int, end: int, *, accepted: bool = True) -> ProfileBoundar
     )
 
 
+def _run_peaks_with_half_widths(*half_widths: int):
+    """Each image column is an ROI with valleys at 90 minus and plus its half-width."""
+    offsets = np.arange(1, 151) - 90
+    columns = [
+        12.0 + np.cos(np.clip(offsets, -2 * width, 2 * width) * np.pi / width)
+        for width in half_widths
+    ]
+    image = 3.0 * np.column_stack(columns)
+    rois = [
+        ISezROI(f"{i:02d}", i, i, low=1, high=image.shape[0])
+        for i in range(1, image.shape[1] + 1)
+    ]
+    return Step4Frame._compute_auto_detection_run(image, rois, set(), STEP4_AUTO_DETECTION_DEFAULTS)
+
+
 class _VariableStub:
     def __init__(self):
         self.value = ""
@@ -96,7 +111,6 @@ class Step4AutomaticBoundaryDetectionTests(unittest.TestCase):
         with (
             mock.patch("aidas.steps.step4_analyze_isez.intensity_profile", return_value=_bell_profile()),
             mock.patch("aidas.steps.step4_analyze_isez.detect_profile_boundaries", side_effect=detections),
-            mock.patch("aidas.steps.step4_analyze_isez.apply_profile_detection_consistency", side_effect=lambda values, **_: values),
             mock.patch("aidas.steps.step4_analyze_isez._extended_end_suggestion", return_value=None) as retry,
             mock.patch("aidas.steps.step4_analyze_isez.adjust_isez_bounds", side_effect=[
                 (80, 88, 0.0), (88, 93, 0.0), (80, 100, 0.0), (78, 100, 0.0), (78, 100, 0.0),
@@ -114,6 +128,26 @@ class Step4AutomaticBoundaryDetectionTests(unittest.TestCase):
         self.assertEqual(run.completed, {"05": saved})
         analyze.assert_called_once()
         self.assertEqual(retry.call_count, 3)
+
+    def test_narrow_majority_cannot_reject_two_usable_rois(self):
+        run = _run_peaks_with_half_widths(3, 3, 3, 12, 12)
+
+        self.assertEqual(
+            {suffix: (roi.start, roi.end) for suffix, roi in run.completed.items()},
+            {"04": (78, 102), "05": (78, 102)},
+        )
+        self.assertEqual(set(run.reviews), {"01", "02", "03"})
+        self.assertEqual(run.removed_clicks, set(run.reviews))
+        for reason in run.reviews.values():
+            self.assertIn("6 samples apart", reason)
+
+    def test_consensus_still_flags_a_usable_outlier_for_confirmation(self):
+        run = _run_peaks_with_half_widths(3, 3, 3, 12, 12, 12, 4)
+
+        self.assertEqual(set(run.completed), {"04", "05", "06"})
+        self.assertEqual(run.roi_clicks["07"], [86.0, 94.0])
+        self.assertFalse(run.reviews["07"].accepted)
+        self.assertIn("consensus near 78-102", run.reviews["07"].reason)
 
     def test_extended_end_requires_a_real_minimum_and_leaves_it_for_confirmation(self):
         roi = ISezROI("01", 1, 2)
@@ -168,6 +202,17 @@ class Step4AutomaticBoundaryDetectionTests(unittest.TestCase):
         self.assertTrue(all(item.accepted for item in results[:-1]))
         self.assertFalse(results[-1].accepted)
         self.assertIn("consensus", results[-1].reason)
+
+    def test_consistency_skips_batches_with_fewer_than_three_accepted_references(self):
+        pending = [_detection(86, 94, accepted=False)] * 4 + [_detection(78, 102, accepted=False)]
+        candidate = _detection(78, 102)
+        for count in range(3):
+            with self.subTest(accepted=count):
+                detections = pending + [candidate] * count
+                self.assertEqual(apply_profile_detection_consistency(detections), detections)
+                self.assertEqual(
+                    apply_profile_detection_consistency([candidate], reference=detections), [candidate],
+                )
 
     def test_cross_roi_consistency_tolerance_is_measured_in_samples(self):
         detections = [

@@ -122,6 +122,8 @@ class Step2CompletedFolderPromptTests(unittest.TestCase):
         self.step.on_continue_to_step3.assert_called_once_with([str(self.folder)])
 
     def test_empty_folder_offers_retry_and_rescans_new_selection(self):
+        self.step.preferences = Mock()
+        self.step.preferences.get.return_value = str(self.folder)
         panel = self._panel([])
         self.assertTrue(panel.empty_notice.winfo_viewable())
         self.assertFalse(panel.next_button.winfo_viewable())
@@ -130,12 +132,14 @@ class Step2CompletedFolderPromptTests(unittest.TestCase):
             notice.select_folder_button.invoke()
             scan.assert_not_called()
         self.assertIs(panel.empty_notice, notice)
+        self.step.preferences.set.assert_not_called()
         selected = self.folder / "new-selection"
         self._source(selected)
         with patch("aidas.steps.step2_annotate.filedialog.askdirectory", return_value=str(selected)), patch.object(panel, "_start_scan") as scan:
             notice.select_folder_button.invoke()
             scan.assert_called_once_with()
         self.assertEqual(panel.root_dir, str(selected))
+        self.step.preferences.set.assert_called_once_with("step2_last_segmentation_folder", str(selected))
         self.assertIsNone(panel.empty_notice)
         panel._scan_done(*self.frame._scan_step2_batch_segmentation_folders(selected))
         self.root.update()

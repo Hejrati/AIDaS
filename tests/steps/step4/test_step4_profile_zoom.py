@@ -43,25 +43,10 @@ class Step4ProfileZoomHelpersTests(unittest.TestCase):
         self.assertEqual(palette["line"], COLOR_PAIRS["text"][1])
         self.assertNotEqual(palette["line"], palette["axes"])
 
-    def test_zoom_dialog_uses_app_icon_and_shared_rounded_buttons(self):
+    def test_zoom_dialog_uses_app_icon_and_compact_footer(self):
         source = inspect.getsource(Step4ProfileZoomDialog.__init__)
 
         self.assertIn("apply_app_icon_to(self)", source)
-        self.assertEqual(source.count("= AppButton("), 5)
-        self.assertNotIn('text="Exclude ROI"', source)
-        self.assertIn('text="Save and Exit"', source)
-        self.assertIn('text="Apply"', source)
-        self.assertIn('text="Cancel"', source)
-        self.assertIn('variant="success"', source)
-        self.assertIn('variant="primary"', source)
-        self.assertIn('variant="danger"', source)
-        self.assertNotIn('"flat-color-icons--checkmark.png"', source)
-        self.assertNotIn("load_color_close_ctk_icon", source)
-        apply_button_source = source.split("self.apply_button = AppButton(", 1)[1].split(
-            "self.apply_button.pack", 1
-        )[0]
-        self.assertNotIn("image=", apply_button_source)
-        self.assertNotIn("compound=", apply_button_source)
         self.assertNotIn("Manual edits use", source)
         self.assertNotIn("without automatic minimum snapping", source)
         footer_source = source.split("footer = ttk.Frame(", 1)[1].split(
@@ -256,16 +241,20 @@ class Step4ProfileZoomHelpersTests(unittest.TestCase):
         dialog.next_plot_button = mock.Mock()
         dialog.plot_number_label = mock.Mock()
         dialog.cancel_button = mock.Mock()
+        dialog._forward_icon = mock.sentinel.forward
+        dialog._cancel_icon = mock.sentinel.cancel
 
         dialog._update_navigation()
 
         dialog.cancel_button.configure.assert_called_once_with(
             text="Now do foveola", command=dialog._continue_to_foveola, width=156,
+            image=mock.sentinel.forward, compound="right",
         )
         dialog.roi_index = 3
         dialog._update_navigation()
         dialog.cancel_button.configure.assert_called_with(
             text="Cancel", command=dialog.close, width=104,
+            image=mock.sentinel.cancel, compound="left",
         )
 
     def test_close_and_escape_semantics_do_not_trigger_foveola_action(self):

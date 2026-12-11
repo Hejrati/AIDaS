@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -135,7 +136,11 @@ class Step3Step4HandoffTests(unittest.TestCase):
     def test_completed_r_batch_records_only_valid_step4_outputs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            complete = _write_flat_light_pair(root / "complete")
+            complete = _write_flat_light_pair(root / "eye" / "temporal")
+            nasal = _write_flat_light_pair(complete.with_name("nasal"))
+            (nasal / "_flat_LIGHT.RData").touch()
+            unrelated = _write_flat_light_pair(root / "other-eye" / "nasal")
+            (unrelated / "_flat_LIGHT.RData").touch()
             incomplete = root / "incomplete"
             incomplete.mkdir()
             failed = root / "failed"
@@ -151,6 +156,7 @@ class Step3Step4HandoffTests(unittest.TestCase):
             frame.info_var = _Var()
             frame._pending_batch_restart = None
             frame._pending_batch_folders = None
+            frame._step4_existing_batch_folders = (nasal, unrelated)
             frame._set_process_buttons = lambda _state: None
             frame._update_continue_to_step4_button_state = lambda: None
             frame._open_batch_r_result_tabs = lambda folders: opened.extend(folders)
@@ -163,8 +169,31 @@ class Step3Step4HandoffTests(unittest.TestCase):
                 ]
             )
 
-            self.assertEqual(frame.step4_result_folders, [complete.resolve()])
+            self.assertEqual(frame.step4_result_folders, [nasal.resolve(), complete.resolve()])
             self.assertEqual(opened, [complete, incomplete])
+
+    def test_step3_reuses_only_current_complete_companion_pairs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            nasal = _write_flat_light_pair(root / "nasal")
+            temporal = _write_flat_light_pair(root / "temporal")
+            rdata = temporal / "_flat_LIGHT.RData"
+            rdata.touch()
+            frame = Step3Frame.__new__(Step3Frame)
+
+            self.assertEqual(
+                frame._step4_folders_after_batch([nasal], [temporal]),
+                [nasal.resolve(), temporal.resolve()],
+            )
+
+            (temporal / "_flat_LIGHT.img").unlink()
+            self.assertEqual(frame._step4_folders_after_batch([nasal], [temporal]), [nasal.resolve()])
+            _write_flat_light_pair(temporal)
+
+            for suffix in ("hdr", "img"):
+                (temporal / f"Light.{suffix}").touch()
+            os.utime(rdata, (1, 1))
+            self.assertEqual(frame._step4_folders_after_batch([nasal], [temporal]), [nasal.resolve()])
 
     def test_step4_resolves_only_exact_transferred_folders(self):
         with tempfile.TemporaryDirectory() as temp_dir:

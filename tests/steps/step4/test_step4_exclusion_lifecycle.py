@@ -120,9 +120,12 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     exclusion_button = frame.roi_exclusion_button
                     assert exclusion_button.cget('text') == 'Exclude'
                     assert exclusion_button.cget('state') == 'normal'
-                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['warning']
-                    exclude_icon = exclusion_button.cget('image')
-                    assert exclude_icon is frame._roi_inclusion_icons['Exclude']
+                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['exclude']
+                    def button_glyph():
+                        return exclusion_button.cget('image').cget('light_image').getchannel('A').tobytes()
+                    exclude_glyph = button_glyph()
+                    assert frame.next_roi_button.cget('compound') == 'right'
+                    assert frame.previous_roi_button.cget('compound') == 'left'
                     for button in (frame.previous_roi_button, frame.next_roi_button):
                         assert button.cget('fg_color') == COLOR_PAIRS['primary_soft']
                         assert button.cget('border_color') == COLOR_PAIRS['primary']
@@ -176,8 +179,7 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     assert all(value == '' for value in frame.roi_table.item('0', 'values')[1:])
                     assert exclusion_button.cget('text') == 'Include'
                     assert exclusion_button.cget('fg_color') == COLOR_PAIRS['primary']
-                    assert exclusion_button.cget('image') is frame._roi_inclusion_icons['Include']
-                    assert exclusion_button.cget('image') is not exclude_icon
+                    assert button_glyph() != exclude_glyph
                     frame.roi_table.focus_force()
                     root.update()
                     assert frame.roi_table.selection() == ('0',)
@@ -190,8 +192,8 @@ class Step4ExclusionLifecycleTests(unittest.TestCase):
                     assert_table_checkbox('0', 'checked')
                     assert all(value not in ('', 'N/A') for value in frame.roi_table.item('0', 'values')[1:])
                     assert exclusion_button.cget('text') == 'Exclude'
-                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['warning']
-                    assert exclusion_button.cget('image') is exclude_icon
+                    assert exclusion_button.cget('fg_color') == COLOR_PAIRS['exclude']
+                    assert button_glyph() == exclude_glyph
                     exclusion_button.invoke()
                     assert frame.excluded_rois == {'01'}
                     frame.next_roi_button.invoke()

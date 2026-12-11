@@ -902,12 +902,9 @@ class Step1Frame(SidebarStepFrame):
 
     # helper for param rows
     def _initial_sdb_dir(self):
-        """Resolve initial SDB directory.
-
-        Returns:
-            str: Default Desktop directory for initial browser location.
-        """
-        return SDB_DEFAULT_DIR
+        """Restore the saved SDB search folder when it is available."""
+        saved = self.preferences.get(SDB_PREF_KEY) if self.preferences is not None else None
+        return str(existing_directory(saved) or SDB_DEFAULT_DIR)
 
     def set_sdb_directory(self, directory):
         """Set active SDB directory and persist the value in preferences.
@@ -1569,12 +1566,12 @@ class Step1Frame(SidebarStepFrame):
 
     def _browse_sdb_dir(self):
         """Prompt for a parent folder and recursively discover SDB folders."""
+        initial_dir = existing_directory(self.sdb_dir_var.get()) or existing_directory(SDB_DEFAULT_DIR)
         directory = filedialog.askdirectory(
             title="Select parent folder containing SDB subfolders",
-            initialdir=self.sdb_dir_var.get() or None,
+            initialdir=str(initial_dir) if initial_dir is not None else None,
         )
-        if directory:
-            self.set_sdb_directory(directory)
+        if directory and self.set_sdb_directory(directory):
             self.refresh_sdb_list(preview_first=True)
 
     def _reset_sdb_dir_to_default(self):

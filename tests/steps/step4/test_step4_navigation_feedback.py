@@ -8,9 +8,17 @@ from unittest import mock
 
 import customtkinter as ctk
 import numpy as np
+from matplotlib.backend_bases import MouseEvent
+from PIL import Image
 
 from aidas.steps.step4_analyze_isez import RESULTS_HEADERS, Step4ProfileZoomDialog
+from aidas.ui.components import AppButton
 from aidas.ui.theme import COLOR_PAIRS
+from aidas.utils.ui_utils import asset_path
+
+
+def _glyph(button):
+    return button.cget("image").cget("light_image").getchannel("A")
 
 
 class _QuietRoot(ctk.CTk):
@@ -236,14 +244,19 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         dialog._on_save_callback.assert_not_called()
 
     def test_previous_and_next_visit_flagged_incomplete_and_excluded_profiles(self):
-        dialog = self._open_dialog(feedback_ms=0, navigation_indices=[0, 1, 2, 3])
+        set_excluded = mock.Mock()
+        dialog = self._open_dialog(
+            feedback_ms=0, navigation_indices=[0, 1, 2, 3],
+            can_change_exclusion=True, on_set_excluded=set_excluded,
+        )
 
         def load(index):
             options = self._profile_options(index)
+            options["can_change_exclusion"] = index != 3
             if index in (1, 2):
                 options.update(start=None, end=None, requires_confirmation=True, review_required=index == 1)
             if index == 3:
-                options["excluded"] = True
+                options.update(excluded=True, read_only=True)
             return options
 
         self.navigate.side_effect = load
@@ -253,6 +266,20 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
                 self._wait_for_navigation()
                 self.assertEqual(dialog.roi_index, expected)
                 self.assertTrue(dialog.plot_number_label.winfo_ismapped())
+                button = dialog.exclusion_button
+                self.assertEqual(dialog._exclusion_title.get_visible(), expected == 3)
+                self.assertFalse(dialog._include_hint.get_visible())
+                if expected == 3:
+                    self.assertEqual(button.cget("text"), "Include")
+                    self.assertEqual(button.cget("state"), "disabled")
+                    self.assertEqual(button.cget("fg_color"), COLOR_PAIRS["surface_subtle"])
+                    dialog._on_press(SimpleNamespace(inaxes=dialog.ax, xdata=38, button=1))
+                    button.invoke()
+                else:
+                    self.assertEqual(button.cget("text"), "Exclude")
+                    self.assertEqual(button.cget("state"), "normal")
+                    self.assertEqual(button.cget("fg_color"), COLOR_PAIRS["exclude"])
+        set_excluded.assert_not_called()
         dialog._on_apply_callback.assert_not_called()
         dialog._on_save_callback.assert_not_called()
 
@@ -262,6 +289,15 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         dialog._move_boundary("start", 25, refresh_measurements=True)
         values = {name: variable.get() for name, variable in dialog.measurement_vars.items()}
         self.assertEqual(dialog.exclusion_button.cget("text"), "Exclude")
+        for button, label, color in (
+            (dialog.save_button, "Save and Exit", "success_button"),
+            (dialog.apply_button, "Apply", "primary"),
+            (dialog.cancel_button, "Cancel", "danger"),
+        ):
+            self.assertIsInstance(button, AppButton)
+            self.assertEqual(button.cget("text"), label)
+            self.assertEqual(button.cget("fg_color"), COLOR_PAIRS[color])
+        self.assertIsNone(dialog.apply_button.cget("image"))
 
         dialog.exclusion_button.invoke()
 
@@ -269,13 +305,133 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         self.assertEqual(dialog.exclusion_button.cget("text"), "Include")
         self.assertEqual(dialog.save_button.cget("state"), "disabled")
         self.assertEqual({name: variable.get() for name, variable in dialog.measurement_vars.items()}, values)
+        self.assertTrue(dialog._exclusion_shade.get_visible())
+        self.assertGreaterEqual(dialog._exclusion_shade.get_alpha(), 0.65)
+        self.assertGreater(dialog._exclusion_shade.get_zorder(), dialog._boundary_curve.get_zorder())
+        self.assertEqual(dialog._exclusion_title.get_text(), "Excluded")
+        self.assertTrue(dialog._exclusion_title.get_visible())
+        self.assertTrue(dialog._include_hint.get_visible())
 
-        dialog.exclusion_button.invoke()
+        x, y = dialog.ax.transAxes.transform((0.5, 0.5))
+        for name, button, double in (
+            ("motion_notify_event", None, False), ("button_press_event", 3, False),
+            ("button_press_event", 1, False), ("button_release_event", 1, False),
+            ("button_press_event", 1, True), ("button_release_event", 1, False),
+        ):
+            event = MouseEvent(name, dialog.canvas, x, y, button=button, dblclick=double)
+            dialog.canvas.callbacks.process(name, event)
+            if button is None:
+                self.assertEqual(dialog.canvas.get_tk_widget().cget("cursor"), "hand2")
+                self.assertFalse(dialog._crosshair_x.get_visible())
 
+        self.assertFalse(dialog._exclusion_title.get_visible())
+        self.assertFalse(dialog._exclusion_shade.get_visible())
+        self.assertFalse(dialog._include_hint.get_visible())
         self.assertEqual(dialog.exclusion_button.cget("text"), "Exclude")
         self.assertEqual(dialog.save_button.cget("state"), "normal")
         self.assertEqual((dialog._start, dialog._end), (25, 70))
         self.assertEqual(set_excluded.call_args_list, [mock.call(0, True), mock.call(0, False)])
+        dialog._on_apply_callback.assert_not_called()
+        dialog._on_save_callback.assert_not_called()
+
+    def test_clicking_an_excluded_incomplete_plot_only_restores_inclusion(self):
+        set_excluded = mock.Mock(side_effect=lambda _index, excluded: excluded)
+        dialog = self._open_dialog(
+            excluded=True, review_required=True, start=None, end=None,
+            can_change_exclusion=True, on_set_excluded=set_excluded,
+        )
+        self.assertTrue(dialog._exclusion_title.get_visible())
+        dialog._on_press(SimpleNamespace(inaxes=None, xdata=None, button=1))
+        event = SimpleNamespace(inaxes=dialog.ax, xdata=38, button=1)
+        dialog._actions_busy = True
+        dialog._on_press(event)
+        set_excluded.assert_not_called()
+        dialog._actions_busy = False
+        dialog._on_press(event)
+        set_excluded.assert_called_once_with(0, False)
+        self.assertEqual(dialog._pending_boundary_samples, ())
+        self.assertEqual(dialog.save_button.cget("state"), "disabled")
+        dialog._on_press(event)
+        self.assertEqual(dialog._pending_boundary_samples, (38,))
+
+    def test_focused_excluded_plot_accepts_keyboard_inclusion(self):
+        set_excluded = mock.Mock(side_effect=lambda _index, excluded: excluded)
+        dialog = self._open_dialog(can_change_exclusion=True, on_set_excluded=set_excluded)
+        chart = dialog.canvas.get_tk_widget()
+        for key in ("Return", "space"):
+            dialog.exclusion_button.invoke()
+            chart.focus_force()
+            self.root.update()
+            chart.event_generate(f"<KeyPress-{key}>")
+            self.assertFalse(dialog._exclusion_title.get_visible())
+            self.assertEqual((dialog._start, dialog._end), (20, 70))
+        self.assertEqual(set_excluded.call_args_list, [mock.call(0, True), mock.call(0, False)] * 2)
+        dialog._on_save_callback.assert_not_called()
+
+    def test_review_choices_fit_together_and_tab_in_display_order(self):
+        dialog = self._open_dialog(
+            review_required=True, can_change_exclusion=True, on_set_excluded=mock.Mock(),
+            navigation_indices=[0, 1],
+        )
+        width, height = tk.Wm.wm_minsize(dialog)
+        tk.Wm.wm_geometry(dialog, f"{width}x{height}")
+        self.addCleanup(ctk.set_widget_scaling, ctk.ScalingTracker.widget_scaling)
+        ctk.set_widget_scaling(1.25)
+        self.root.update()
+        exclude, confirm, cancel = dialog.exclusion_button, dialog.save_button, dialog.cancel_button
+        self.assertFalse(dialog.apply_button.winfo_ismapped())
+        with Image.open(asset_path("ic--baseline-save.png")) as floppy:
+            self.assertEqual(_glyph(confirm).tobytes(), floppy.convert("RGBA").getchannel("A").tobytes())
+        cross = _glyph(cancel)
+        side = cross.width
+        self.assertTrue(all(cross.getpixel((x, y)) for x, y in (
+            (side // 3, side // 3), (side // 2, side // 2), (side // 3, 2 * side // 3),
+        )))
+        self.assertEqual(cross.getpixel((side // 2, side // 3)), 0)
+        for button in (confirm, cancel, dialog.previous_plot_button):
+            self.assertLess(button._image_label.winfo_x(), button._text_label.winfo_x())
+        self.assertLess(dialog.next_plot_button._text_label.winfo_x(), dialog.next_plot_button._image_label.winfo_x())
+        for left, right in ((exclude, confirm), (confirm, cancel)):
+            self.assertTrue(left.winfo_viewable() and right.winfo_viewable())
+            self.assertEqual(left.winfo_rooty(), right.winfo_rooty())
+            gap = right.winfo_rootx() - (left.winfo_rootx() + left.winfo_width())
+            self.assertGreaterEqual(gap, 0)
+            self.assertLess(gap, left.winfo_width() / 2)
+            self.assertIs(left.tk_focusNext(), right)
+        self.assertGreaterEqual(exclude.winfo_rootx(), dialog.winfo_rootx())
+        self.assertLessEqual(cancel.winfo_rootx() + cancel.winfo_width(),
+                             dialog.winfo_rootx() + dialog.winfo_width())
+
+    def test_exclusion_color_and_icon_follow_the_keyboard_action_in_both_themes(self):
+        set_excluded = mock.Mock(side_effect=lambda _index, excluded: excluded)
+        dialog = self._open_dialog(
+            review_required=True, can_change_exclusion=True, on_set_excluded=set_excluded,
+        )
+        exclude = dialog.exclusion_button
+        self.addCleanup(ctk.set_appearance_mode, "System")
+        for mode, index in (("Light", 0), ("Dark", 1)):
+            with self.subTest(mode=mode):
+                ctk.set_appearance_mode(mode)
+                self.root.update()
+                self.assertEqual(exclude._text_label.cget("bg"), COLOR_PAIRS["exclude"][index])
+                self.assertEqual(exclude._text_label.cget("fg"), COLOR_PAIRS["on_primary"][index])
+                exclude_glyph = _glyph(exclude).tobytes()
+                exclude.focus_force()
+                self.root.update()
+                exclude.event_generate("<KeyPress-space>")
+                self.assertEqual(exclude.cget("text"), "Include")
+                self.assertEqual(exclude._text_label.cget("bg"), COLOR_PAIRS["primary"][index])
+                self.assertNotEqual(_glyph(exclude).tobytes(), exclude_glyph)
+                dialog._apply_aidas_theme()
+                self.assertTrue(dialog._exclusion_title.get_visible())
+                self.assertTrue(dialog._include_hint.get_visible())
+                self.assertEqual(dialog.save_button.cget("state"), "disabled")
+                exclude.event_generate("<KeyPress-Return>")
+                self.assertEqual(exclude.cget("text"), "Exclude")
+                self.assertEqual(_glyph(exclude).tobytes(), exclude_glyph)
+                self.assertEqual(dialog.save_button.cget("state"), "normal")
+        self.assertEqual(set_excluded.call_args_list, [mock.call(0, True), mock.call(0, False)] * 2)
+        dialog._on_save_callback.assert_not_called()
 
     def test_old_release_cannot_clear_feedback_for_a_new_navigation(self):
         dialog = self._open_dialog(feedback_ms=10000)

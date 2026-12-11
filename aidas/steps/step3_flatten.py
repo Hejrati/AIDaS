@@ -2721,21 +2721,26 @@ class Step3Frame(SidebarStepFrame):
         super().destroy()
 
     @staticmethod
-    def _normalize_step4_result_folders(folders):
-        """Return unique folders containing complete ``_flat_LIGHT`` pairs."""
-
-        normalized = []
-        seen = set()
+    def _step4_folder_paths(folders):
+        """Resolve supplied folders or flattened Analyze filenames to their directories."""
         for value in folders or ():
             if not value:
                 continue
-            folder = Path(value).expanduser()
-            if folder.name.lower() in {"_flat_light.hdr", "_flat_light.img"}:
-                folder = folder.parent
             try:
+                folder = Path(value).expanduser()
+                if folder.name.lower() in {"_flat_light.hdr", "_flat_light.img"}:
+                    folder = folder.parent
                 folder = folder.resolve()
             except (OSError, RuntimeError):
                 continue
+            yield folder
+
+    @classmethod
+    def _normalize_step4_result_folders(cls, folders):
+        """Return unique folders containing complete ``_flat_LIGHT`` pairs."""
+        normalized = []
+        seen = set()
+        for folder in cls._step4_folder_paths(folders):
             if not (
                 (folder / "_flat_LIGHT.hdr").is_file()
                 and (folder / "_flat_LIGHT.img").is_file()
@@ -2755,34 +2760,48 @@ class Step3Frame(SidebarStepFrame):
             getattr(self, "step4_result_folders", ())
         )
 
-    def _step4_folders_after_batch(self, successful_folders, existing_folders):
-        """Carry a previously flattened side from the same batch with its processed mate."""
-        if not existing_folders:
-            return self._normalize_step4_result_folders(successful_folders)
-        existing_by_side = {
-            (folder.parent, folder.name.casefold()): folder
-            for folder in map(Path, existing_folders)
-        }
-        opposite_side = {"nasal": "temporal", "temporal": "nasal"}
-        handoff_folders = []
-        for folder in successful_folders:
-            ready = self._normalize_step4_result_folders([folder])
-            if not ready:
+    def _step4_folders_after_batch(self, successful_folders, existing_folders, *, attempted_folders=None):
+        """Carry an unambiguous saved counterpart alongside a newly flattened side."""
+        successful_folders = tuple(successful_folders or ())
+        ready = self._normalize_step4_result_folders(successful_folders)
+        if not ready or not existing_folders:
+            return ready
+
+        # Failed and incomplete attempts still identify siblings. They cannot
+        # be reused from disk or make another folder look like the only match.
+        if attempted_folders is None:
+            attempted_folders = successful_folders
+        attempted = set(self._step4_folder_paths(attempted_folders))
+        reusable = set(self._step4_folder_paths(existing_folders)) - attempted
+        by_subject = {folder.parent: set() for folder in ready}
+        for folder in attempted | reusable:
+            if folder.parent in by_subject:
+                by_subject[folder.parent].add(folder)
+
+        handoff = {folder: (folder,) for folder in ready}
+        for siblings in by_subject.values():
+            temporal = {folder for folder in siblings if folder.name.strip().casefold() == "temporal"}
+            nasal = {folder for folder in siblings if folder.name.strip().casefold() == "nasal"}
+            # Step 4 recognizes a descriptive nasal name when it is the only
+            # non-temporal sibling. An explicitly named nasal takes precedence.
+            nasal = nasal or (siblings - temporal)
+            if len(temporal) != 1 or len(nasal) != 1:
                 continue
-            peer_side = opposite_side.get(folder.name.casefold())
-            peer = existing_by_side.get((folder.parent, peer_side))
-            reusable = []
+            nasal_folder, = nasal
+            temporal_folder, = temporal
+            if nasal_folder in handoff and temporal_folder in reusable:
+                current, peer = nasal_folder, temporal_folder
+            elif temporal_folder in handoff and nasal_folder in reusable:
+                current, peer = temporal_folder, nasal_folder
+            else:
+                continue
             try:
-                if peer is not None and self._folder_has_r_data(peer):
-                    reusable = self._normalize_step4_result_folders([peer])
+                if self._folder_has_r_data(peer) and self._normalize_step4_result_folders([peer]):
+                    handoff[current] = (nasal_folder, temporal_folder)
             except OSError:
                 # An inaccessible old result must not block the new results.
-                pass
-            if peer_side == "nasal":
-                handoff_folders.extend(reusable + ready)
-            else:
-                handoff_folders.extend(ready + reusable)
-        return list(dict.fromkeys(handoff_folders))
+                continue
+        return [folder for group in handoff.values() for folder in group]
 
     def _reconcile_step4_result_folders(self):
         """Forget removed outputs without treating a fresh session as invalid."""
@@ -5249,6 +5268,7 @@ class Step3Frame(SidebarStepFrame):
         existing_folders = self.__dict__.pop("_step4_existing_batch_folders", ())
         self.step4_result_folders = self._step4_folders_after_batch(
             successful_folders, existing_folders,
+            attempted_folders=(result["folder"] for result in results),
         )
         self._update_continue_to_step4_button_state()
 

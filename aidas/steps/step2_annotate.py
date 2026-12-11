@@ -53,7 +53,7 @@ from aidas.ui.scrolling_text import ScrollingText
 from aidas.ui.tabs import ClosableTabView
 from aidas.ui.theme import COLOR_PAIRS, COLORS, SHAPES, TYPOGRAPHY
 from aidas.utils.batch_summary import format_batch_summary
-from aidas.utils.filesystem import DirectoryScanLimitExceeded, find_candidate_directories, skipped_directories_warning
+from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, find_candidate_directories, skipped_directories_warning
 from aidas.utils.worker_polling import WorkerCompletionGuard
 from aidas.utils.io_utils import read_analyze, read_tiff, write_analyze, scale_image
 from aidas.utils.log_paths import app_log_dir
@@ -415,6 +415,19 @@ class Step2BatchSegmentationTable(BatchSelectionMixin, ttk.Frame):
             callback(len(self.selected_rows()))
 
 
+def _ask_segmentation_folder(parent, preferences, *, title, fallback_dir):
+    """Remember the folder confirmed in either Step 2 folder picker."""
+    key = "step2_last_segmentation_folder"
+    saved = preferences.get(key) if preferences is not None else None
+    initial_dir = existing_directory(saved) or existing_directory(fallback_dir)
+    folder = filedialog.askdirectory(
+        parent=parent, title=title, initialdir=str(initial_dir) if initial_dir is not None else None,
+    )
+    if folder and preferences is not None and folder != saved:
+        preferences.set(key, folder)
+    return folder
+
+
 class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
     """Embedded panel for selecting folders to run through Step 2 AI segmentation."""
 
@@ -610,8 +623,9 @@ class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         self.empty_notice.pack(fill="both", expand=True)
 
     def _select_another_folder(self):
-        folder = filedialog.askdirectory(
-            parent=self, title="Choose a folder for segmentation", initialdir=self.root_dir,
+        folder = _ask_segmentation_folder(
+            self, getattr(self.step_frame, "preferences", None),
+            title="Choose a folder for segmentation", fallback_dir=self.root_dir,
         )
         if not folder:
             return
@@ -1516,9 +1530,9 @@ class Step2Frame(SidebarStepFrame):
             messagebox.showerror("Missing model", f"AI_ForAIDAS boundary model not found:\n{model_path}")
             return
 
-        folder = filedialog.askdirectory(
-            title="Choose a parent folder for segmentation",
-            initialdir=self._default_batch_initial_dir(),
+        folder = _ask_segmentation_folder(
+            self, self.preferences, title="Choose a parent folder for segmentation",
+            fallback_dir=self._default_batch_initial_dir(),
         )
         if not folder:
             return

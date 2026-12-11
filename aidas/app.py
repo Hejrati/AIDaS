@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 import webbrowser
 import weakref
-from tkinter import filedialog, ttk
+from tkinter import ttk
 
 import customtkinter as ctk
 from PIL import Image, ImageTk
@@ -1515,13 +1515,7 @@ class AIDaSApp(ctk.CTk):
 
     def _menu_browse_sdb(self) -> None:
         self.notebook.select(0)
-        directory = filedialog.askdirectory(
-            title="Select parent folder containing SDB subfolders",
-            initialdir=self.step1.sdb_dir_var.get() or None,
-        )
-        if directory:
-            self.step1.set_sdb_directory(directory)
-            self.step1.refresh_sdb_list(preview_first=True)
+        self.step1._browse_sdb_dir()
 
     def _set_interface(self, mode_name: str) -> str:
         """Switch presentation shells immediately around retained workflows."""
