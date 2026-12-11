@@ -286,6 +286,23 @@ class Step4ProfileZoomHelpersTests(unittest.TestCase):
                 self.assertEqual(dialog._saved_bounds, (2, 8))
                 self.assertEqual(dialog._applied_bounds, (2, 8))
 
+    def test_button_refresh_failure_keeps_edits_available_for_apply_or_save(self):
+        for action in ("apply", "save"):
+            with self.subTest(action=action):
+                dialog = self._zoom_dialog(changed=True)
+                callback = getattr(dialog, f"_on_{action}_callback")
+                with mock.patch.object(
+                    dialog.save_button, "state", side_effect=[ValueError("Button refresh failed"), ()],
+                ):
+                    with self.assertRaisesRegex(ValueError, "Button refresh failed"):
+                        getattr(dialog, f"_{action}")()
+                self.assertFalse(dialog._actions_busy)
+                self.assertEqual(dialog._saved_bounds, (2, 8))
+                self.assertEqual((dialog._start, dialog._end), (4, 19))
+                callback.assert_not_called()
+                getattr(dialog, f"_{action}")()
+                callback.assert_called_once_with(3, 4, 19, adjust_bounds=False)
+
     def test_dialog_unchanged_or_busy_actions_do_not_invoke_callbacks(self):
         for busy in (False, True):
             with self.subTest(busy=busy):

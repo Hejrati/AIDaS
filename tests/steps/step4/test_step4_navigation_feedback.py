@@ -226,6 +226,32 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         self.navigate.assert_called_once_with(3)
         self.assertEqual(dialog.roi_index, 3)
 
+    def test_roi_20_can_be_visited_from_both_sides_and_continue_to_foveola(self):
+        foveola = mock.Mock()
+        self.navigate.side_effect = lambda index: self._profile_options(index) | {"can_change_exclusion": True}
+        dialog = self._open_dialog(
+            roi_index=18, roi_suffix="19", source_folder="nasal", navigation_indices=list(range(21)),
+            on_foveola=foveola, foveola_after_index=19, can_change_exclusion=True,
+            on_set_excluded=lambda _index, excluded: excluded,
+        )
+        dialog._move_boundary("start", 25, refresh_measurements=True)
+        for direction, roi_number in (("Right", 20), ("Right", 21), ("Left", 20), ("Left", 19), ("Right", 20)):
+            with self.subTest(direction=direction, roi=roi_number):
+                button = dialog.next_plot_button if direction == "Right" else dialog.previous_plot_button
+                button.invoke()
+                self._wait_for_navigation()
+                self.assertEqual(dialog.title(), f"ROI Profile Editor — NASAL — ROI {roi_number}")
+                self.assertEqual(dialog.cancel_button.cget("text"), "Now do foveola" if roi_number == 20 else "Cancel")
+                self.assertEqual(dialog.cancel_button.cget("state"), "normal")
+                self.assertEqual(dialog.exclusion_button.cget("state"), "normal")
+                if roi_number == 19:
+                    self.assertEqual((dialog._start, dialog._end), (25, 70))
+        dialog.cancel_button.invoke()
+        foveola.assert_called_once_with()
+        self.assertFalse(dialog.winfo_exists())
+        dialog._on_save_callback.assert_not_called()
+        dialog._on_apply_callback.assert_not_called()
+
     def test_browsing_feedback_preserves_unapplied_drafts(self):
         dialog = self._open_dialog(feedback_ms=0)
         dialog._move_boundary("start", 25, refresh_measurements=True)
@@ -518,6 +544,47 @@ class Step4NavigationFeedbackTests(unittest.TestCase):
         dialog.next_plot_button.invoke()
         self._wait_for_navigation()
         self.assertEqual(dialog.roi_index, 3)
+
+    def test_button_refresh_error_before_navigation_is_queued_allows_retry(self):
+        dialog = self._open_dialog(feedback_ms=0)
+        refresh = dialog._update_action_states
+
+        def fail_when_disabling():
+            refresh()
+            if dialog._actions_busy:
+                raise ValueError("Button refresh failed")
+
+        with mock.patch.object(dialog, "_update_action_states", side_effect=fail_when_disabling):
+            with self.assertRaisesRegex(ValueError, "Button refresh failed"):
+                dialog.next_plot_button.invoke()
+        self.assertFalse(dialog._actions_busy)
+        self.assertFalse(dialog.next_plot_button._is_visually_pressed())
+        self.assertEqual(dialog.next_plot_button.cget("state"), "normal")
+        self.assertEqual(dialog.cancel_button.cget("state"), "normal")
+        self.navigate.assert_not_called()
+        dialog.next_plot_button.invoke()
+        self._wait_for_navigation()
+        self.navigate.assert_called_once_with(3)
+
+    def test_button_refresh_error_after_loading_releases_navigation_feedback(self):
+        dialog = self._open_dialog()
+        refresh = dialog._update_action_states
+
+        def fail_when_enabling():
+            refresh()
+            if not dialog._actions_busy:
+                raise ValueError("Button refresh failed")
+
+        with mock.patch.object(dialog, "_update_action_states", side_effect=fail_when_enabling):
+            dialog.next_plot_button.invoke()
+            self._wait_for_navigation()
+        self.assertEqual([str(error[1]) for error in self.callback_errors], ["Button refresh failed"])
+        self.callback_errors.clear()
+        self.assertEqual(dialog.roi_index, 3)
+        self.assertFalse(dialog.next_plot_button._is_visually_pressed())
+        dialog.previous_plot_button.invoke()
+        self._wait_for_navigation()
+        self.assertEqual(dialog.roi_index, 0)
 
     def test_close_before_deferred_load_cancels_navigation(self):
         dialog = self._open_dialog()

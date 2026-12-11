@@ -6,6 +6,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from aidas.ui.components import AppButton
+from aidas.ui.images import close_icon
 from aidas.ui.theme import (
     CLASSIC_COLOR_PAIRS, MODERN_COLOR_PAIRS,
     apply_appearance_mode, get_interface_mode, refresh_interface_widgets,
@@ -92,6 +93,30 @@ class UIIconColorTests(unittest.TestCase):
 
         self.assertEqual(tinted.getpixel((0, 0)), (7, 19, 28, 0))
         self.assertEqual(tinted.getpixel((1, 0)), (7, 19, 28, 128))
+
+    def test_replacing_a_tinted_icon_updates_both_theme_bitmaps_and_display_size(self):
+        try:
+            root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        cross = close_icon(root, size=18)
+        arrow = load_ctk_image(root, "flat-color-icons--right.png", size=20)
+        button = AppButton(root, image=cross, variant="danger")
+
+        for source, state in ((arrow, "disabled"), (cross, "normal")):
+            with self.subTest(state=state):
+                button.configure(image=source, state=state)
+                tinted = button.cget("image")
+                self.assertEqual(tinted.cget("size"), source.cget("size"))
+                for mode in ("light_image", "dark_image"):
+                    bitmap = tinted.cget(mode)
+                    original = source.cget(mode)
+                    self.assertEqual(bitmap.size, original.size)
+                    self.assertEqual(bitmap.getchannel("A").tobytes(), original.getchannel("A").tobytes())
+                button.state(["!disabled"] if state == "disabled" else ["disabled"])
+                self.assertIs(button.cget("image"), tinted)
 
     def test_action_icons_follow_labels_through_live_theme_and_state_changes(self):
         root = None

@@ -2158,18 +2158,19 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._navigation_feedback_button = button
         self._navigation_feedback_started = time.monotonic()
         self._actions_busy = True
-        button.set_pressed(True)
-        self._update_action_states()
         try:
+            button.set_pressed(True)
+            self._update_action_states()
             # Yield to Tk so the pressed button is painted before profile work.
             self._navigation_load_after_id = self.after_idle(
                 lambda: self._perform_profile_navigation(target, token),
             )
-        except tk.TclError:
+        except Exception:
             self._actions_busy = False
             self._release_navigation_feedback(token)
             if not self._closing:
                 self._update_action_states()
+                raise
 
     def _can_confirm_and_advance(self) -> bool:
         return (
@@ -2198,32 +2199,27 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         if self._closing or token is not self.__dict__.get("_navigation_feedback_token"):
             return
         self._navigation_load_after_id = None
-        loaded = False
         try:
             self.update_idletasks()
             if self._closing or token is not self.__dict__.get("_navigation_feedback_token"):
                 return
             options = self._on_navigate_callback(target)
-            if options is not None and not self._closing:
-                self._load_profile(**options)
-                # Finish painting the destination before releasing the button.
-                self.canvas.draw()
-                loaded = True
-        finally:
-            self._actions_busy = False
-            if not self._closing:
-                self._update_action_states()
-            if not loaded or self._closing:
-                self._release_navigation_feedback(token)
-            elif token is self.__dict__.get("_navigation_feedback_token"):
+            if options is None or self._closing:
+                return
+            self._load_profile(**options)
+            if token is self.__dict__.get("_navigation_feedback_token"):
                 elapsed = (time.monotonic() - self._navigation_feedback_started) * 1000
                 remaining = max(0, int(self.NAVIGATION_FEEDBACK_MS - elapsed))
                 if remaining:
                     self._navigation_release_after_id = self.after(
                         remaining, lambda: self._release_navigation_feedback(token),
                     )
-                else:
-                    self._release_navigation_feedback(token)
+        finally:
+            self._actions_busy = False
+            if self.__dict__.get("_navigation_release_after_id") is None:
+                self._release_navigation_feedback(token)
+            if not self._closing:
+                self._update_action_states()
 
     def _load_profile(
         self, *, roi_index, roi_suffix, profile, start, end,
@@ -2267,7 +2263,6 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._draw_profile()
         self._refresh_measurements()
         self._update_review_controls()
-        self._update_navigation()
 
     def _update_profile_title(self) -> None:
         title = " \u2014 ".join(filter(None, (
@@ -2902,9 +2897,8 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         if not self._can_commit_selection() or self.__dict__.get("_review_required", False):
             return
         self._actions_busy = True
-        self._update_action_states()
-        applied = False
         try:
+            self._update_action_states()
             applied = bool(self._on_apply_callback(
                 self.roi_index, self._start, self._end, adjust_bounds=self._adjust_bounds,
             ))
@@ -2914,16 +2908,16 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
                 self._requires_confirmation = False
         finally:
             self._actions_busy = False
-            self._update_action_states()
+            if not self._closing:
+                self._update_action_states()
 
     def _save(self) -> None:
         if not self._can_commit_selection():
             return
         advance = self.__dict__.get("_review_required", False) and self._can_confirm_and_advance()
         self._actions_busy = True
-        self._update_action_states()
-        saved = False
         try:
+            self._update_action_states()
             saved = bool(self._on_save_callback(
                 self.roi_index, self._start, self._end, adjust_bounds=self._adjust_bounds,
             ))

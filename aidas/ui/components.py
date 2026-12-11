@@ -364,12 +364,15 @@ class AppButton(ctk.CTkButton):
                 "dark_image": _tint_icon(dark_source, dark_color),
                 "size": size,
             }
-            if self._aidas_tinted_action_icon is None:
+            icon = self._aidas_tinted_action_icon
+            # CTk validates each theme bitmap against the other even when
+            # configure() receives both. Replace the pair together on a size change.
+            if icon is None or icon.cget("light_image").size != light_source.size:
                 self._aidas_tinted_action_icon = OwnedCTkImage(
                     self._aidas_action_icon_master, **options,
                 )
             else:
-                self._aidas_tinted_action_icon.configure(**options)
+                icon.configure(**options)
             self._aidas_action_icon_signature = signature
         return self._aidas_tinted_action_icon
 
