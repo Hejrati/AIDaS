@@ -3,16 +3,18 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from itertools import accumulate
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from aidas.canvas.image_canvas import ImageCanvas
 from aidas.steps.step1_resize_raw import Step1Frame
 from aidas.utils.io_utils import read_analyze, read_raw_oct, write_analyze
-from aidas.utils.sdb_reader import detect_sdb_image
+from aidas.utils.sdb_reader import detect_sdb_image, read_sdb_view
 
+from tests.support.retina import curved_retina
 from tests.support.sdb_fixture import build_cmdb, ir_chunk, metadata_chunk, oct_chunk
 
 
@@ -39,15 +41,36 @@ class _Canvas:
     def __init__(self):
         self.image = None
         self.roi_enabled = False
+        self.roi = None
+        self.zoom = 1.0
+        self.canvas = Mock()
+        self._render_visible_image = Mock()
+        self.canvas.xview.return_value = (0.0, 1.0)
+        self.canvas.yview.return_value = (0.0, 1.0)
 
     def get_image(self):
         return self.image
 
     def set_image(self, image):
         self.image = image
+        self.zoom = 1.0
 
     def enable_roi(self, enabled):
         self.roi_enabled = enabled
+        if not enabled:
+            self.roi = None
+
+    def get_roi(self):
+        return self.roi
+
+    def set_roi(self, roi):
+        self.roi = roi
+
+    def get_zoom(self):
+        return self.zoom
+
+    def set_zoom(self, zoom):
+        self.zoom = zoom
 
 
 class Step1SdbAutoImportTests(unittest.TestCase):
@@ -56,7 +79,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.folder = Path(self.temporary.name)
         self.errors = self.enterContext(patch(f"{STEP1}.messagebox.showerror"))
-        self.enterContext(patch(f"{STEP1}.messagebox.showwarning"))
+        self.warnings = self.enterContext(patch(f"{STEP1}.messagebox.showwarning"))
         self.enterContext(patch.object(Step1Frame, "_ask_bright_pixel_action", return_value=False))
 
     def _frame(self, *, width=8, height=6, offset=0):
@@ -80,7 +103,6 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         frame.current_file = None
         frame._source_roi = None
         frame._sdb_image_info = None
-        frame._sdb_manual_import = False
         frame._sdb_showing_saved_crop = False
         frame._setting_detected_import_params = False
         frame._crop_contours = None
@@ -88,6 +110,10 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         frame._source_crop_contours = None
         frame._source_crop_oct_layout = None
         frame.image_canvas = _Canvas()
+        frame.sdb_preview_prompt = Mock()
+        frame.sdb_preview_prompt_title = Mock()
+        frame.sdb_preview_prompt_message = Mock()
+        frame.sdb_preview_prompt_details = Mock()
         frame.view_mode_var = _Variable("source")
         frame.sdb_params_summary_var = _Variable("")
         frame.bright_pixel_status_var = _Variable("")
@@ -130,16 +156,25 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         )
 
     def _full_pixels(self, frame, source):
+        if frame._sdb_image_info is not None:
+            return read_sdb_view(source, frame._sdb_image_info).pixels
         return read_raw_oct(source, **frame.raw_import_params)
 
     def _assert_native_words_in_full_view(self, frame, words):
         info = frame._sdb_image_info
-        start = (info.offset - frame.raw_import_params["offset"]) // 2
-        self.assertEqual(frame._crop_oct_layout, (start, info.width, info.height))
+        start, width, height = frame._crop_oct_layout
+        self.assertEqual((width, height), (info.width, info.height))
+        self.assertEqual(start % width, 0)
         np.testing.assert_array_equal(
-            frame.raw_image.ravel()[start:start + words.size].reshape(words.shape),
+            frame.raw_image[start // width:start // width + height],
             words,
         )
+
+    def _legacy_source(self, name="legacy"):
+        words = (np.arange(48, dtype=np.uint16) * 257).reshape(6, 8)
+        source = self.folder / f"{name}.sdb"
+        source.write_bytes(words.astype("<u2").tobytes())
+        return source, words
 
     def _native_source(
         self, name="native", *, width=8, height=6, frames=1, edb="match", words=None
@@ -168,6 +203,30 @@ class Step1SdbAutoImportTests(unittest.TestCase):
             ]))
         return source, words
 
+    def _positioned_retina(self, position):
+        height, width = 496, 320
+        if position in {"center", "left", "right"}:
+            retina, _top, _bottom = curved_retina(height=height, width=200, wrapped=True)
+            words = np.full((height, width), 65535 if position == "left" else 0, dtype=np.uint16)
+            left = {"left": 0, "center": 60, "right": 120}[position]
+            words[:, left:left + retina.shape[1]] = retina
+        else:
+            retina, _top, _bottom = curved_retina(height=height, width=width, wrapped=True)
+            if position == "top":
+                words = np.vstack((retina[65:], np.resize(retina[-45:], (65, width))))
+            else:
+                words = np.vstack((np.resize(retina[:45], (260, width)), retina[:-260]))
+        return self._native_source(position, width=width, height=height, edb=None, words=words)
+
+    def _wrap_retina(self, shift):
+        height, width = 496, 320
+        retina, _top, _bottom = curved_retina(height=height, width=width, wrapped=True)
+        rows = np.arange(height)[:, None] - np.arange(width) // 3
+        words = np.take_along_axis(retina, np.clip(rows, 0, height - 1), axis=0)
+        words[:, -2:] = 65535
+        words = np.roll(words, shift)
+        return self._native_source(f"wrap-{shift}", width=width, height=height, edb=None, words=words)
+
     def test_native_file_uses_image_header_and_unchanged_raw_pixels(self):
         source, words = self._native_source()
         frame = self._frame(width=768, height=1200, offset=1050)
@@ -178,110 +237,113 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         info = frame._sdb_image_info
         self.assertEqual((info.width, info.height), (8, 6))
         self.assertGreater(info.offset, 140)
+        expected = self._full_pixels(frame, source)
         self.assertEqual(frame.raw_import_params, {
-            "width": 8, "height": 1200, "offset": 0,
+            "width": 8, "height": expected.shape[0], "offset": 0,
             "bit_depth": 16, "little_endian": True,
         })
-        self.assertEqual(self._form_values(frame), ("8", "1200", "0", True))
-        expected = self._full_pixels(frame, source)
+        self.assertEqual(self._form_values(frame), ("8", str(expected.shape[0]), "0", True))
         np.testing.assert_array_equal(frame.raw_image, expected)
         self._assert_native_words_in_full_view(frame, words)
         self.assertEqual(frame.raw_image.dtype, np.dtype("uint16"))
         np.testing.assert_array_equal(frame.image_canvas.image, expected)
         summary = frame.sdb_params_summary_var.get()
         self.assertIn("Auto-detected OCT: 8 × 6", summary)
-        self.assertIn("Full SDB view", summary)
         self.assertIn("1 scan", summary)
         self.assertIn("SDB/EDB confirmed", summary)
-        self.assertFalse(frame._sdb_manual_import)
 
-    def test_full_view_keeps_configured_leading_offset_and_covers_entire_file(self):
+    def test_native_full_view_ignores_legacy_geometry_defaults(self):
         source, words = self._native_source()
         for configured_height in (6, 80):
             with self.subTest(configured_height=configured_height):
                 frame = self._frame(width=768, height=configured_height, offset=2)
                 self.assertTrue(frame._open_raw(str(source)))
-                rows_to_end = (source.stat().st_size - 2 + 15) // 16
+                expected = self._full_pixels(frame, source)
                 self.assertEqual(frame.raw_import_params, {
-                    "width": 8, "height": max(configured_height, rows_to_end),
-                    "offset": 2, "bit_depth": 16, "little_endian": True,
+                    "width": 8, "height": expected.shape[0],
+                    "offset": 0, "bit_depth": 16, "little_endian": True,
                 })
-                np.testing.assert_array_equal(frame.raw_image, self._full_pixels(frame, source))
+                np.testing.assert_array_equal(frame.raw_image, expected)
                 self._assert_native_words_in_full_view(frame, words)
-                self.assertGreaterEqual(frame.raw_image.size * 2, source.stat().st_size - 2)
-                self.assertEqual(frame.offset_var.get(), "2")
+                self.assertGreaterEqual(frame.raw_image.nbytes, source.stat().st_size)
+                self.assertEqual(frame.offset_var.get(), "0")
         self.errors.assert_not_called()
 
-    def test_auto_import_matches_manual_preview_normalization_and_saved_pixels(self):
+    def test_aligned_native_preview_normalization_preserves_saved_pixels(self):
         source, words = self._native_source()
         original_bytes = source.read_bytes()
-        auto = self._frame(width=768, height=1200, offset=1050)
-        self.assertTrue(auto._open_raw(str(source)))
-        info = auto._sdb_image_info
-        expected = self._full_pixels(auto, source)
+        frame = self._frame(width=768, height=1200, offset=1050)
+        self.assertTrue(frame._open_raw(str(source)))
+        expected = self._full_pixels(frame, source)
+        self.assertEqual(frame.raw_image.dtype, np.dtype("uint16"))
+        np.testing.assert_array_equal(frame.raw_image, expected)
+        np.testing.assert_array_equal(frame._source_raw_image, expected)
+        self.assertFalse(frame._source_bright_pixels_smoothed)
 
-        manual_folder = self.folder / "manual"
-        manual_folder.mkdir()
-        manual_source = manual_folder / "native.sdb"
-        manual_source.write_bytes(original_bytes)
-        manual_pixels = read_raw_oct(manual_source, **auto.raw_import_params)
-        manual = self._frame()
-        self.assertTrue(manual._load_image(manual_pixels, str(manual_source)))
-
-        for frame in (auto, manual):
-            self.assertEqual(frame.raw_image.dtype, np.dtype("uint16"))
-            np.testing.assert_array_equal(frame.raw_image, expected)
-            self.assertEqual(frame.raw_image.tobytes(), expected.tobytes())
-            np.testing.assert_array_equal(frame._source_raw_image, expected)
-            self.assertFalse(frame._source_bright_pixels_smoothed)
-
-        # Both imports retain the canvas's existing unsigned min/max display
-        # scaling. Its 8-bit preview must not replace the stored 16-bit pixels.
-        display = ImageCanvas._to_display(None, manual_pixels)
+        # The 8-bit display must not replace any stored 16-bit samples.
         np.testing.assert_array_equal(
-            ImageCanvas._to_display(None, auto.image_canvas.image), display
-        )
-        np.testing.assert_array_equal(
-            display,
+            ImageCanvas._to_display(None, frame.image_canvas.get_image()),
             (expected.astype(np.float64) * (255.0 / 65535)).astype(np.uint8),
         )
-        np.testing.assert_array_equal(auto.raw_image, expected)
-
-        self._assert_native_words_in_full_view(auto, words)
-        start = auto._crop_oct_layout[0]
-        self.assertEqual(start % info.width, 0, "This fixture's OCT block is row aligned.")
-        for frame in (auto, manual):
-            frame._source_roi = (0, start // info.width, info.width, info.height)
-            self.assertTrue(frame._crop_and_scale())
+        np.testing.assert_array_equal(frame.raw_image, expected)
+        self._assert_native_words_in_full_view(frame, words)
+        start, width, height = frame._crop_oct_layout
+        frame._source_roi = (0, start // width, width, height)
+        self.assertTrue(frame._crop_and_scale())
         signed = np.repeat(words.astype(np.int16), 3, axis=1)
         stack = np.stack([signed, signed])
         saved_bytes = np.stack([np.flipud(signed)] * 2).astype(">i2").tobytes()
-        for output in (self.folder, manual_folder):
-            np.testing.assert_array_equal(read_analyze(output / "light"), stack)
-            self.assertEqual((output / "light.img").read_bytes(), saved_bytes)
-        np.testing.assert_array_equal(auto.processed_image, manual.processed_image)
-        np.testing.assert_array_equal(
-            ImageCanvas._to_display(None, auto.image_canvas.image),
-            ImageCanvas._to_display(None, manual.image_canvas.image),
-        )
+        np.testing.assert_array_equal(read_analyze(self.folder / "light"), stack)
+        self.assertEqual((self.folder / "light.img").read_bytes(), saved_bytes)
         self.assertEqual(source.read_bytes(), original_bytes)
-        self.assertEqual(manual_source.read_bytes(), original_bytes)
         self.errors.assert_not_called()
 
-    def test_auto_open_keeps_manual_byte_order_and_reset_uses_configured_default(self):
+    def test_oct_first_native_file_displays_eye_data_above_exactly_aligned_oct(self):
+        source = self.folder / "oct-first.sdb"
+        words = (np.arange(48, dtype=np.uint16) + 30000).reshape(6, 8)
+        infrared = np.arange(32, 64, dtype=np.uint8).reshape(4, 8)
+        strip = b"distinct strip data!"
+        original = build_cmdb([
+            oct_chunk(8, 6, words),
+            ir_chunk(8, 4, infrared),
+            {"kind": 0x40002710, "ind": 0, "payload": strip},
+        ])
+        source.write_bytes(original)
+        # Fixture payloads appear in OCT, IR, strip order in the actual file.
+        oct_bytes = words.astype("<u2", copy=False).tobytes()
+        self.assertLess(original.index(oct_bytes), original.index(infrared.tobytes()))
+        frame = self._frame(offset=2, height=1200)
+
+        self.assertTrue(frame._open_raw(str(source)))
+
+        self.assertTrue(frame.image_canvas.roi_enabled)
+        self.assertFalse(frame._is_read_only_preview())
+        frame.sdb_preview_prompt.place.assert_not_called()
+        self.assertEqual(frame.raw_import_params["offset"], 0)
+        display_bytes = frame.image_canvas.get_image().astype("<u2", copy=False).tobytes()
+        ir_start = display_bytes.index(infrared.tobytes())
+        strip_start = display_bytes.index(strip)
+        start, width, height = frame._crop_oct_layout
+        self.assertEqual(ir_start % (2 * width), 0)
+        self.assertLess(ir_start, strip_start)
+        self.assertLess(strip_start, start * 2)
+        self.assertEqual(start + width * height, frame.raw_image.size)
+        self._assert_native_words_in_full_view(frame, words)
+        frame._source_roi = (0, start // width, width, height)
+        self.assertTrue(frame._crop_and_scale())
+        signed = np.repeat(words.astype(np.int16), 3, axis=1)
+        np.testing.assert_array_equal(read_analyze(self.folder / "light"), np.stack([signed, signed]))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_native_open_uses_file_byte_order_instead_of_legacy_setting(self):
         source, words = self._native_source()
         frame = self._frame(width=768, height=1200, offset=1050)
         frame.endian_var.set(False)
 
         self.assertTrue(frame._open_raw(str(source)))
 
-        self.assertEqual(self._form_values(frame), ("8", "1200", "0", False))
-        self.assertFalse(frame.raw_import_params["little_endian"])
-        manual = self._full_pixels(frame, source)
-        np.testing.assert_array_equal(frame.raw_image, manual)
-        self._assert_native_words_in_full_view(frame, words.byteswap())
-        self.assertTrue(frame._set_default_import_params())
         self.assertTrue(frame.endian_var.get())
+        self.assertTrue(frame.raw_import_params["little_endian"])
         np.testing.assert_array_equal(
             frame.raw_image,
             self._full_pixels(frame, source),
@@ -346,25 +408,343 @@ class Step1SdbAutoImportTests(unittest.TestCase):
 
     def test_navigation_between_dimensions_does_not_reload_previous_source(self):
         first, _expected_first = self._native_source("first")
-        second, words_second = self._native_source("second", width=5, height=4, frames=2)
+        second, words_second = self._native_source("second", width=5, height=4)
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(first)))
 
-        with patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect, patch(
-            f"{STEP1}.read_raw_oct", wraps=read_raw_oct
-        ) as read_raw:
+        with (
+            patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect,
+            patch(f"{STEP1}.read_sdb_view", wraps=read_sdb_view) as read_native,
+            patch(f"{STEP1}.read_raw_oct") as read_raw,
+        ):
             self.assertTrue(frame._open_raw(str(second)))
 
         self.errors.assert_not_called()
         detect.assert_called_once_with(str(second))
-        read_raw.assert_called_once_with(str(second), **frame.raw_import_params)
+        read_native.assert_called_once_with(str(second), frame._sdb_image_info)
+        read_raw.assert_not_called()
         self.assertEqual(frame.current_file, str(second))
         self.assertEqual(self._form_values(frame)[0], "5")
-        expected_height = (second.stat().st_size + 9) // 10
+        expected_height = self._full_pixels(frame, second).shape[0]
         self.assertEqual(self._form_values(frame)[1], str(expected_height))
         np.testing.assert_array_equal(frame.raw_image, self._full_pixels(frame, second))
         self._assert_native_words_in_full_view(frame, words_second)
-        self.assertIn("2 scans", frame.sdb_params_summary_var.get())
+        self.assertIn("1 scan", frame.sdb_params_summary_var.get())
+
+    def test_cancelling_multiple_scans_restores_the_open_image_and_skips_saved_crop(self):
+        first, _words = self._native_source("first")
+        multiple, _words = self._native_source("multiple", frames=2)
+        frame = self._frame()
+        self.assertTrue(frame._open_raw(str(first)))
+        previous_image = frame.image_canvas.get_image()
+        previous_raw = frame.raw_image
+        previous_roi = frame._source_roi
+        previous_form = self._form_values(frame)
+        frame.image_canvas.set_roi((1, 2, 3, 4))
+        frame.image_canvas.set_zoom(2.0)
+        frame.image_canvas.canvas.xview.return_value = (0.2, 0.6)
+        frame.image_canvas.canvas.yview.return_value = (0.1, 0.5)
+        saved = np.arange(12, dtype=np.int16).reshape(3, 4)
+        write_analyze(self.folder / "light", np.stack([saved, saved]))
+
+        with (
+            patch(f"{STEP1}.messagebox.askyesno") as modal,
+            patch.object(frame, "_load_saved_crop") as load_saved,
+            patch(f"{STEP1}.read_sdb_view", wraps=read_sdb_view) as read_preview,
+            patch(f"{STEP1}.read_raw_oct") as read_raw,
+        ):
+            self.assertFalse(frame._open_raw(str(multiple)))
+            self.assertIsNotNone(frame._sdb_preview)
+            self.assertTrue(frame._is_read_only_preview())
+            frame.sdb_preview_prompt.place.assert_called_once()
+            self.assertIsNot(frame.image_canvas.get_image(), previous_image)
+            self.assertEqual(frame.current_file, str(first))
+            self.assertFalse(frame.image_canvas.roi_enabled)
+            self.assertFalse(frame._resolve_sdb_preview(False))
+
+        modal.assert_not_called()
+        load_saved.assert_not_called()
+        read_preview.assert_called_once()
+        read_raw.assert_not_called()
+        frame.sdb_preview_prompt.place_forget.assert_called()
+        self.assertIsNone(frame._sdb_preview)
+        self.assertFalse(frame._is_read_only_preview())
+        self.assertEqual(frame.current_file, str(first))
+        self.assertIs(frame.raw_image, previous_raw)
+        self.assertIs(frame.image_canvas.get_image(), previous_image)
+        self.assertEqual(frame._source_roi, previous_roi)
+        self.assertEqual(self._form_values(frame), previous_form)
+        self.assertTrue(frame.image_canvas.roi_enabled)
+        self.assertEqual(frame.image_canvas.get_roi(), (1, 2, 3, 4))
+        self.assertEqual(frame.image_canvas.get_zoom(), 2.0)
+        frame.image_canvas.canvas.xview_moveto.assert_called_with(0.2)
+        frame.image_canvas.canvas.yview_moveto.assert_called_with(0.1)
+        frame.image_canvas._render_visible_image.assert_called()
+
+    def test_inline_prompt_warns_about_an_unsaved_crop_and_cancel_keeps_it(self):
+        single, _words = self._native_source("single")
+        multiple, _words = self._native_source("multiple", frames=2)
+        frame = self._frame()
+        self.assertTrue(frame._open_raw(str(single)))
+        crop = np.arange(12, dtype=np.int16).reshape(3, 4)
+        frame.processed_image = crop
+        frame.image_canvas.set_image(crop)
+        frame.image_canvas.enable_roi(False)
+
+        with patch(f"{STEP1}.messagebox.askyesno") as modal:
+            self.assertFalse(frame._open_raw(str(multiple)))
+            message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+            self.assertIn("unsaved crop", message.casefold())
+            self.assertFalse(frame._resolve_sdb_preview(False))
+            modal.assert_not_called()
+
+        self.assertEqual(frame.current_file, str(single))
+        self.assertIs(frame.processed_image, crop)
+        self.assertFalse(frame._processed_image_saved)
+        self.assertIs(frame.image_canvas.get_image(), crop)
+        self.assertFalse(frame.image_canvas.roi_enabled)
+
+    def test_multiple_scans_preview_preserves_raw_layout_with_ordered_oct_scans(self):
+        multiple = self.folder / "multiple.sdb"
+        words = np.arange(12, dtype=np.uint16).reshape(2, 6)
+        infrared = np.arange(24, dtype=np.uint8).reshape(4, 6)
+        chunks = [
+            oct_chunk(6, 2, words + 3000, ids=(1, 2, 4), slice_id=0),
+            oct_chunk(6, 2, words + 2000, slice_id=7),
+            ir_chunk(6, 4, infrared, slice_id=0),
+            {"kind": 0x40002710, "ind": 0, "payload": b"strip data"},
+            oct_chunk(6, 2, words + 1000, slice_id=1),
+        ]
+        trailer = b"\xaa\x55" * 3
+        original = build_cmdb(chunks) + trailer
+        multiple.write_bytes(original)
+        single, single_words = self._native_source("single")
+        frame = self._frame(height=1200, offset=2)
+        frame.read_only_warning = Mock()
+        directory_end = 140 + 44 * len(chunks)
+        boundaries = list(accumulate(
+            (60 + len(chunk["payload"]) for chunk in chunks), initial=directory_end,
+        ))
+        third_scan, second_scan, localizer, strip, first_scan = (
+            original[start:end] for start, end in zip(boundaries, boundaries[1:])
+        )
+        # The localizer starts after its 80-byte chunk/image header. Four
+        # padding bytes put that payload at the start of a 12-byte row.
+        raw_prefix = original[:directory_end] + bytes(4) + localizer + strip + trailer
+        # At six words per row, each 104-byte OCT chunk needs four bytes
+        # before the next chunk to keep the same starting column.
+        raw_preview = raw_prefix + bytes(4).join((first_scan, second_scan, third_scan))
+        displayed = raw_preview + bytes(-len(raw_preview) % 12)
+        preview_pixels = np.frombuffer(displayed, dtype="<u2").reshape(-1, 6)
+
+        with (
+            patch(f"{STEP1}.messagebox.askyesno") as modal,
+            patch.object(frame, "_offer_bright_pixel_removal") as bright_pixels,
+            patch.object(frame, "_set_sdb_parameters_enabled") as import_controls,
+        ):
+            self.assertFalse(frame._open_raw(str(multiple)))
+            frame.sdb_preview_prompt.place.assert_called_once()
+            self.assertIsNotNone(frame._sdb_preview)
+            self.assertTrue(frame._is_read_only_preview())
+            self.assertFalse(frame.image_canvas.roi_enabled)
+            self.assertEqual(frame.image_canvas.get_image().dtype, np.uint16)
+            np.testing.assert_array_equal(frame.image_canvas.get_image(), preview_pixels)
+            self.assertFalse(frame._crop_and_scale())
+            self.assertTrue(frame._resolve_sdb_preview(True))
+
+            modal.assert_not_called()
+            self.warnings.assert_not_called()
+            frame.sdb_preview_prompt.place_forget.assert_called()
+            bright_pixels.assert_not_called()
+            import_controls.assert_called_with(False)
+            self.assertIsNone(frame._sdb_preview)
+            self.assertTrue(frame._is_read_only_preview())
+            self.assertEqual(frame.current_file, str(multiple))
+            warning_widget = frame.read_only_warning
+            warning_widget.place.assert_called_once()
+            warning = warning_widget.configure.call_args.kwargs["text"].casefold()
+            self.assertRegex(warning, r"read[ -]only")
+            self.assertRegex(warning, r"(?:multiple|\b3\b).*(?:scan|retin)")
+            np.testing.assert_array_equal(frame.image_canvas.get_image(), preview_pixels)
+            self.assertFalse(frame.image_canvas.roi_enabled)
+            self.assertIsNone(frame._source_roi)
+
+            frame.view_mode_var.set("target")
+            self.assertFalse(frame._on_view_mode_changed())
+            with patch(f"{STEP1}.read_raw_oct") as read_raw:
+                self.assertFalse(frame._apply_import_params())
+                read_raw.assert_not_called()
+            np.testing.assert_array_equal(frame.image_canvas.get_image(), preview_pixels)
+
+            with patch(f"{STEP1}.write_analyze") as write:
+                self.assertFalse(frame._crop_and_scale())
+                frame.processed_image = np.zeros((3, 4), dtype=np.int16)
+                self.assertFalse(frame._save_processed_image())
+                write.assert_not_called()
+            frame.processed_image = None
+
+        warning_widget.place_forget.reset_mock()
+        self.assertTrue(frame._open_raw(str(single)))
+        self.assertFalse(frame._is_read_only_preview())
+        warning_widget.place_forget.assert_called()
+        self.assertTrue(frame.image_canvas.roi_enabled)
+        self._assert_native_words_in_full_view(frame, single_words)
+
+    def test_intact_vertical_positions_and_centered_padding_stay_editable(self):
+        for direction in ("top", "bottom", "center"):
+            with self.subTest(direction=direction):
+                source, words = self._positioned_retina(direction)
+                frame = self._frame()
+
+                self.assertTrue(frame._open_raw(str(source)))
+
+                self.errors.assert_not_called()
+                self.assertFalse(frame._is_read_only_preview())
+                self.assertTrue(frame.image_canvas.roi_enabled)
+                frame.sdb_preview_prompt.place.assert_not_called()
+                self._assert_native_words_in_full_view(frame, words)
+
+    def test_native_edge_marker_does_not_make_intact_scan_read_only(self):
+        source, words = self._wrap_retina(0)
+        frame = self._frame()
+
+        self.assertTrue(frame._open_raw(str(source)))
+
+        self.assertFalse(frame._is_read_only_preview())
+        frame.sdb_preview_prompt.place.assert_not_called()
+        self._assert_native_words_in_full_view(frame, words)
+
+    def test_lateral_padding_and_payload_wrap_open_only_as_read_only(self):
+        left, _words = self._positioned_retina("left")
+        right, _words = self._positioned_retina("right")
+        wrapped_left, _words = self._wrap_retina(-61)
+        wrapped_right, _words = self._wrap_retina(61)
+        saved = np.arange(12, dtype=np.int16).reshape(3, 4)
+        write_analyze(self.folder / "light", np.stack([saved, saved]))
+
+        cases = ((left, "left"), (right, "right"), (wrapped_left, "left"), (wrapped_right, "right"))
+        for source, direction in cases:
+            with self.subTest(source=source.name):
+                frame = self._frame()
+                frame.read_only_warning = Mock()
+                frame._on_batch_segment_folders = Mock()
+                expected = read_sdb_view(source, detect_sdb_image(source)).pixels
+                with (
+                    patch(f"{STEP1}.messagebox.askyesno") as modal,
+                    patch.object(frame, "_load_saved_crop") as load_saved,
+                    patch(f"{STEP1}.write_analyze") as write,
+                ):
+                    self.assertFalse(frame._open_raw(str(source)))
+                    self.assertIsNotNone(frame._sdb_preview)
+                    frame.sdb_preview_prompt.place.assert_called_once()
+                    title = frame.sdb_preview_prompt_title.configure.call_args.kwargs["text"]
+                    self.assertIn("horizontal", title.casefold())
+                    message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+                    self.assertIn(f"shifted to the {direction}", message)
+                    np.testing.assert_array_equal(frame.image_canvas.get_image(), expected)
+                    self.assertTrue(frame._resolve_sdb_preview(True))
+                    np.testing.assert_array_equal(frame.image_canvas.get_image(), expected)
+                    self.assertTrue(frame._is_read_only_preview())
+                    self.assertFalse(frame.image_canvas.roi_enabled)
+                    self.assertFalse(frame._crop_and_scale())
+                    self.assertFalse(frame._save_processed_image())
+                    frame._send_cropped_folders_to_step2()
+                    frame._on_batch_segment_folders.assert_not_called()
+                    self.warnings.assert_not_called()
+                    modal.assert_not_called()
+                    load_saved.assert_not_called()
+                    write.assert_not_called()
+
+                warning = frame.read_only_warning.configure.call_args.kwargs["text"].casefold()
+                self.assertRegex(warning, r"read[ -]only")
+                self.assertIn(f"shifted to the {direction}", warning)
+
+    def test_cancelling_lateral_shift_preview_restores_editable_vertical_scan(self):
+        low, _words = self._positioned_retina("bottom")
+        wrapped, _words = self._wrap_retina(61)
+        frame = self._frame()
+        self.assertTrue(frame._open_raw(str(low)))
+        previous_image = frame.image_canvas.get_image()
+        previous_roi = frame._source_roi
+
+        self.assertFalse(frame._open_raw(str(wrapped)))
+        self.assertFalse(frame.image_canvas.roi_enabled)
+        self.assertFalse(frame._resolve_sdb_preview(False))
+
+        self.assertEqual(frame.current_file, str(low))
+        self.assertIs(frame.image_canvas.get_image(), previous_image)
+        self.assertEqual(frame._source_roi, previous_roi)
+        self.assertTrue(frame.image_canvas.roi_enabled)
+
+    def test_flat_native_frame_still_allows_manual_crop(self):
+        words = np.zeros((496, 320), dtype=np.uint16)
+        source, _words = self._native_source("uncertain", width=320, height=496, words=words)
+        frame = self._frame()
+
+        self.assertTrue(frame._open_raw(str(source)))
+
+        self.assertFalse(frame._is_read_only_preview())
+        self.assertTrue(frame.image_canvas.roi_enabled)
+        frame.sdb_preview_prompt.place.assert_not_called()
+
+    def test_intact_off_center_native_retina_can_reopen_its_saved_crop(self):
+        source, _words = self._positioned_retina("bottom")
+        frame = self._frame()
+        saved = np.arange(12, dtype=np.int16).reshape(3, 4)
+        write_analyze(self.folder / "light", np.stack([saved, saved]))
+
+        self.assertTrue(frame._open_raw(str(source)))
+
+        self.assertTrue(frame._processed_image_saved)
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), saved)
+        self.assertFalse(frame._is_read_only_preview())
+        frame.sdb_preview_prompt.place.assert_not_called()
+
+    def test_undo_prompts_if_the_saved_crop_source_has_been_replaced_with_a_shifted_scan(self):
+        source, _words = self._wrap_retina(0)
+        replacement, _words = self._wrap_retina(61)
+        saved = np.arange(12, dtype=np.int16).reshape(3, 4)
+        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        frame = self._frame()
+        self.assertTrue(frame._open_raw(str(source)))
+        source.write_bytes(replacement.read_bytes())
+
+        self.assertFalse(frame._reset())
+
+        self.assertIsNotNone(frame._sdb_preview)
+        frame.sdb_preview_prompt.place.assert_called_once()
+        self.assertTrue((self.folder / "light.hdr").exists())
+        self.assertTrue((self.folder / "light.img").exists())
+        self.assertFalse(frame._resolve_sdb_preview(False))
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), saved)
+
+    def test_existing_saved_output_cannot_send_an_unopened_rejected_file_to_step2(self):
+        multiple, _words = self._native_source("multiple", frames=2)
+        padded, _words = self._positioned_retina("right")
+        wrapped, _words = self._wrap_retina(61)
+        saved = np.arange(12, dtype=np.int16).reshape(3, 4)
+        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        directory = str(self.folder)
+        for source, inline in ((multiple, False), (padded, True), (wrapped, True)):
+            with self.subTest(source=source.name):
+                frame = self._frame()
+                frame._sdb_directory_files[directory] = [str(source)]
+                frame._saved_output_directories.add(frame._path_key(directory))
+                frame._on_batch_segment_folders = Mock()
+                self.warnings.reset_mock()
+
+                frame._send_cropped_folders_to_step2()
+
+                frame._on_batch_segment_folders.assert_not_called()
+                if inline:
+                    self.warnings.assert_not_called()
+                    frame.sdb_preview_prompt.place.assert_called_once()
+                    title = frame.sdb_preview_prompt_title.configure.call_args.kwargs["text"]
+                    self.assertIn("horizontal", title.casefold())
+                else:
+                    frame.sdb_preview_prompt.place.assert_not_called()
+                    self.warnings.assert_called_once()
+                    self.assertIn(source.name, str(self.warnings.call_args))
 
     def test_native_to_legacy_navigation_uses_configured_raw_defaults(self):
         native, _expected_native = self._native_source()
@@ -417,33 +797,30 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.assertEqual(frame._crop_oct_layout, previous_layout)
         self.assertIs(frame._crop_contours, previous_contours)
 
-    def test_width_controls_crop_and_pad_raw_image_without_rereading(self):
-        source, _words = self._native_source()
+    def test_legacy_width_controls_crop_and_pad_without_rereading(self):
+        source, _words = self._legacy_source()
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
         expected = self._full_pixels(frame, source)
-        original_layout = frame._crop_oct_layout
-
         with patch(f"{STEP1}.read_raw_oct") as raw, patch(f"{STEP1}.detect_sdb_image") as detect:
             frame.width_var.set("4")
             np.testing.assert_array_equal(frame.raw_image, expected[:, 2:6])
-            self.assertEqual(frame._crop_oct_layout, ())
+            self.assertIsNone(frame._crop_oct_layout)
             frame.width_var.set("12")
             np.testing.assert_array_equal(frame.raw_image, np.pad(expected, ((0, 0), (2, 2))))
             frame.width_var.set("8")
             np.testing.assert_array_equal(frame.raw_image, expected)
-            self.assertEqual(frame._crop_oct_layout, original_layout)
+            self.assertIsNone(frame._crop_oct_layout)
 
         self.errors.assert_not_called()
         raw.assert_not_called()
         detect.assert_not_called()
         np.testing.assert_array_equal(frame._source_raw_image, expected)
 
-    def test_height_offset_and_endian_edits_preserve_manual_pixel_reading(self):
-        source, words = self._native_source()
+    def test_legacy_height_offset_and_endian_edits_preserve_manual_pixel_reading(self):
+        source, words = self._legacy_source()
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
-        info = frame._sdb_image_info
         original = self._full_pixels(frame, source)
 
         with patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect, patch(
@@ -451,22 +828,21 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         ) as raw:
             frame.height_var.set("4")
             np.testing.assert_array_equal(frame.raw_image, original[:4])
-            frame.offset_var.set(str(info.offset + 8 * 2))
+            frame.offset_var.set("16")
             np.testing.assert_array_equal(frame.raw_image, words[1:5])
-            self.assertEqual(frame._crop_oct_layout, ())
+            self.assertIsNone(frame._crop_oct_layout)
             frame.endian_var.set(False)
             self.assertEqual(frame.raw_image.shape, (4, 8))
             self.assertEqual(frame.raw_image.dtype, np.dtype("uint16"))
             np.testing.assert_array_equal(frame.raw_image, words[1:5].byteswap())
 
         self.errors.assert_not_called()
-        self.assertEqual(detect.call_count, 3)
+        detect.assert_not_called()
         self.assertEqual(raw.call_count, 3)
-        self.assertEqual(frame._sdb_image_info, info)
-        self.assertTrue(frame._sdb_manual_import)
+        self.assertIsNone(frame._sdb_image_info)
 
-    def test_height_reload_after_width_preview_matches_manual_reshape(self):
-        source, _words = self._native_source()
+    def test_legacy_height_reload_after_width_preview_matches_manual_reshape(self):
+        source, _words = self._legacy_source()
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
         offset = frame.raw_import_params["offset"]
@@ -484,15 +860,14 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.assertEqual(frame.raw_image.dtype, np.dtype("uint16"))
         self.errors.assert_not_called()
 
-    def test_cancelled_native_parameter_reload_restores_controls_and_source_geometry(self):
-        source, _words = self._native_source()
+    def test_cancelled_legacy_parameter_reload_restores_controls_and_source_geometry(self):
+        source, _words = self._legacy_source()
         for name in ("height", "offset", "endian"):
             with self.subTest(parameter=name):
                 frame = self._frame()
                 self.assertTrue(frame._open_raw(str(source)))
                 if name == "offset":
                     frame.height_var.set("4")
-                info = frame._sdb_image_info
                 previous_image = frame.raw_image
                 previous_source = frame._source_raw_image
                 previous_working = frame._working_source_raw_image
@@ -516,7 +891,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                     if name == "height":
                         frame.height_var.set("4")
                     elif name == "offset":
-                        frame.offset_var.set(str(info.offset + 8 * 2))
+                        frame.offset_var.set("16")
                     else:
                         frame.endian_var.set(False)
 
@@ -527,7 +902,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                 self.assertIs(frame.raw_image, previous_image)
                 self.assertIs(frame._source_raw_image, previous_source)
                 self.assertIs(frame._working_source_raw_image, previous_working)
-                self.assertIs(frame._sdb_image_info, info)
+                self.assertIsNone(frame._sdb_image_info)
                 self.assertEqual(frame._crop_oct_layout, previous_layout)
                 self.assertIs(frame._crop_contours, previous_contours)
                 self.assertFalse(frame._setting_detected_import_params)
@@ -539,48 +914,55 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                 self.assertTrue(frame.raw_import_params["little_endian"])
         self.errors.assert_not_called()
 
-    def test_manual_offset_edits_can_include_metadata_like_original_importer(self):
-        source, _words = self._native_source()
+    def test_native_raw_controls_cannot_change_the_aligned_view(self):
+        source, words = self._native_source()
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
-        frame.offset_var.set(str(frame._sdb_image_info.offset - 2))
+        initial_form = self._form_values(frame)
+        initial_params = dict(frame.raw_import_params)
+        initial_image = frame.raw_image
+        initial_layout = frame._crop_oct_layout
+
+        with (
+            patch(f"{STEP1}.read_raw_oct") as read_raw,
+            patch(f"{STEP1}.read_sdb_view") as read_native,
+        ):
+            for variable, value in (
+                (frame.width_var, "4"), (frame.height_var, "4"),
+                (frame.offset_var, "12"), (frame.endian_var, False),
+            ):
+                variable.set(value)
+                self.assertEqual(self._form_values(frame), initial_form)
+            read_raw.assert_not_called()
+            read_native.assert_not_called()
 
         self.errors.assert_not_called()
-        self.assertEqual(frame.raw_import_params["offset"], frame._sdb_image_info.offset - 2)
-        expected = self._full_pixels(frame, source)
-        np.testing.assert_array_equal(frame.raw_image, expected)
-        self.assertEqual(frame._crop_oct_layout[0], 1)
-        frame.width_var.set("4")
-        np.testing.assert_array_equal(frame.raw_image, expected[:, 2:6])
-        self.assertEqual(frame._crop_oct_layout, ())
-        self.assertTrue(frame._sdb_manual_import)
+        self.assertIs(frame.raw_image, initial_image)
+        self.assertEqual(frame.raw_import_params, initial_params)
+        self.assertEqual(frame._crop_oct_layout, initial_layout)
+        self._assert_native_words_in_full_view(frame, words)
 
-    def test_reset_defaults_restores_full_manual_view_and_detected_width(self):
+    def test_reset_defaults_keeps_native_view_and_detected_width(self):
         source, words = self._native_source()
         frame = self._frame(width=768, height=1200, offset=1050)
         self.assertTrue(frame._open_raw(str(source)))
         previous_params = dict(frame.raw_import_params)
-        expected = self._full_pixels(frame, source)
-        frame.width_var.set("4")
-        frame.height_var.set("4")
-        self.assertTrue(frame._sdb_manual_import)
+        expected = frame.raw_image
 
         self.assertTrue(frame._set_default_import_params())
 
         self.errors.assert_not_called()
-        self.assertEqual(self._form_values(frame), ("8", "1200", "0", True))
+        self.assertEqual(self._form_values(frame), ("8", str(expected.shape[0]), "0", True))
         self.assertEqual(frame.raw_import_params, previous_params)
-        np.testing.assert_array_equal(frame.raw_image, expected)
+        self.assertIs(frame.raw_image, expected)
         self._assert_native_words_in_full_view(frame, words)
-        self.assertFalse(frame._sdb_manual_import)
 
-    def test_cancelled_native_reset_retains_manual_controls_and_accepted_source(self):
-        source, _words = self._native_source()
+    def test_cancelled_legacy_reset_retains_manual_controls_and_accepted_source(self):
+        source, _words = self._legacy_source()
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
-        info = frame._sdb_image_info
         frame.height_var.set("4")
-        frame.offset_var.set(str(info.offset + 8 * 2))
+        frame.offset_var.set("16")
         expected = self._full_pixels(frame, source)
         frame.width_var.set("4")
         previous_image = frame.raw_image
@@ -600,7 +982,6 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.assertIs(frame.raw_image, previous_image)
         self.assertIs(frame._source_raw_image, previous_source)
         self.assertIs(frame._working_source_raw_image, previous_working)
-        self.assertTrue(frame._sdb_manual_import)
         frame.width_var.set("8")
         np.testing.assert_array_equal(frame.raw_image, expected)
 
@@ -644,9 +1025,15 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         old_image_bytes = (self.folder / "light.img").read_bytes()
         frame = self._frame()
 
-        with patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect:
+        with (
+            patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect,
+            patch(f"{STEP1}.read_sdb_view", wraps=read_sdb_view) as read_native,
+            patch(f"{STEP1}.read_raw_oct", wraps=read_raw_oct) as read_raw,
+        ):
             self.assertTrue(frame._open_raw(str(source)))
-            detect.assert_not_called()
+            detect.assert_called_once_with(str(source))
+            read_native.assert_not_called()
+            read_raw.assert_not_called()
 
         np.testing.assert_array_equal(frame.processed_image, saved)
         self.assertIsNone(frame.raw_image)
@@ -660,12 +1047,12 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         read_before_delete = []
 
         def remove_after_detection(path):
-            read_before_delete.append(detect.called and read_raw.called)
+            read_before_delete.append(detect.called and read_native.called)
             original_remove(path)
 
         with patch(f"{STEP1}.detect_sdb_image", wraps=detect_sdb_image) as detect, patch(
-            f"{STEP1}.read_raw_oct", wraps=read_raw_oct
-        ) as read_raw, patch(f"{STEP1}.os.remove", side_effect=remove_after_detection):
+            f"{STEP1}.read_sdb_view", wraps=read_sdb_view
+        ) as read_native, patch(f"{STEP1}.os.remove", side_effect=remove_after_detection):
             self.assertTrue(frame._reset())
 
         self.errors.assert_not_called()
@@ -677,7 +1064,6 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.assertTrue(frame.image_canvas.roi_enabled)
         self.assertIsNone(frame.processed_image)
         self.assertIn("Auto-detected OCT: 8 × 6", frame.sdb_params_summary_var.get())
-        self.assertIn("Full SDB view", frame.sdb_params_summary_var.get())
 
     def test_undo_cancellation_preserves_saved_crop_and_parameters(self):
         source, _expected = self._native_source()

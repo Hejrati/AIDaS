@@ -325,7 +325,7 @@ class SettingsLayoutMixin:
         ).grid(row=0, column=0, sticky="w", pady=6)
 
     def _build_step1_page(self, page):
-        parameters = self._page_section(page, "Default SDB Image Parameters", row=2)
+        parameters = self._page_section(page, "Legacy Raw SDB Defaults", row=2)
         for row, (key, label) in enumerate((
             ("sdb_raw_width", "Width (px)"), ("sdb_raw_height", "Height (px)"),
             ("sdb_raw_offset", "Offset (bytes)"),

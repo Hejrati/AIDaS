@@ -22,6 +22,8 @@ _ENTRY = struct.Struct("<7IiHHII")
 _CHUNK = struct.Struct("<12s8IiHHII")
 _IMAGE = struct.Struct("<5I")
 _IMAGE_TYPE = 0x40000000
+_OCT_ENCODING = 0x02200201
+_INFRARED_ENCODING = 0x02010201
 _BSCAN_METADATA_TYPE = 10004
 _CONTOUR_TYPE = 10019  # 0x2723; both legacy and current header layouts occur.
 
@@ -48,6 +50,12 @@ class SdbImageInfo:
             "bit_depth": self.bit_depth,
             "little_endian": self.little_endian,
         }
+
+
+@dataclass(frozen=True)
+class SdbView:
+    pixels: np.ndarray
+    oct_pixel_start: int  # Word index in the composed view, independent of disk order.
 
 
 @dataclass(frozen=True)
@@ -172,11 +180,11 @@ def _oct_images(stream: BinaryIO, file_size: int, records: list[_Record]) -> lis
         )
         if width == 0 or height == 0:
             raise ValueError("Invalid Heidelberg OCT image dimensions.")
-        if image_type != 0x02200201:
+        if image_type != _OCT_ENCODING:
             raise ValueError("Unsupported Heidelberg OCT pixel encoding.")
-        if count != width * height or size != record.size or size != 20 + count * 2:
+        if count != width * height or size != record.size or size != _IMAGE.size + count * 2:
             raise ValueError("Heidelberg OCT image dimensions and payload length disagree.")
-        images.append(_OctImage(width, height, record.payload + 20, record.identity))
+        images.append(_OctImage(width, height, record.payload + _IMAGE.size, record.identity))
     # Series/slice order is independent of physical chunk and directory order.
     images.sort(key=lambda image: (image.identity, image.offset))
     return images
@@ -304,6 +312,59 @@ def read_sdb_image(
     return read_sdb_pixels(path, info, little_endian=little_endian)
 
 
+def read_sdb_view(path: str | Path, info: SdbImageInfo) -> SdbView:
+    """Compose the native raw view with row-aligned infrared and OCT pixels.
+
+    Keep the container bytes and auxiliary strips for the familiar display.
+    Order and padding belong to the view. The SDB retains its own layout, and
+    the OCT pixels keep their original values and row order.
+    """
+    with Path(path).open("rb") as stream:
+        file_size = stream.seek(0, 2)
+        if file_size != info.file_size:
+            raise ValueError("The SDB file changed after image detection; reopen it.")
+        records = _records(stream, file_size)
+        if records is None:
+            raise ValueError("This is not a native Heidelberg SDB image.")
+        oct_images = _oct_images(stream, file_size, records)
+        if (not oct_images or len(oct_images) != info.frame_count
+                or (oct_images[0].width, oct_images[0].height, oct_images[0].offset)
+                != (info.width, info.height, info.offset)):
+            raise ValueError("The SDB image layout changed after detection; reopen it.")
+
+        image_headers = _CHUNK.size + _IMAGE.size
+        oct_starts = [image.offset - image_headers for image in oct_images]
+        oct_chunks = set(oct_starts)
+        row_bytes = info.width * 2
+        by_start = {record.start: record for record in records}
+        raw = bytearray()
+        previous_end = 0
+        for record in sorted(records, key=lambda item: item.start):
+            raw.extend(_read_at(stream, file_size, previous_end, record.start - previous_end))
+            end = record.payload + record.size
+            if record.start not in oct_chunks:
+                if (record.kind == _IMAGE_TYPE and record.identity[-1] == 0
+                        and record.size >= _IMAGE.size):
+                    header = _IMAGE.unpack(_read_at(stream, file_size, record.payload, _IMAGE.size))
+                    if header[1] == _INFRARED_ENCODING:
+                        raw.extend(bytes(-(len(raw) + image_headers) % row_bytes))
+                raw.extend(_read_at(stream, file_size, record.start, end - record.start))
+            previous_end = end
+        raw.extend(_read_at(stream, file_size, previous_end, file_size - previous_end))
+
+        # Put the first OCT pixel, rather than the record header, at column zero.
+        start_byte = len(raw) + image_headers
+        first_oct_pixel = (start_byte + (-start_byte % row_bytes)) // 2
+        for start in oct_starts:
+            record = by_start[start]
+            raw.extend(bytes(-(len(raw) + image_headers) % row_bytes))
+            raw.extend(_read_at(stream, file_size, start, _CHUNK.size + record.size))
+
+    raw.extend(bytes(-len(raw) % row_bytes))
+    words = np.frombuffer(raw, dtype="<u2")
+    return SdbView(words.astype(np.uint16, copy=False).reshape(-1, info.width), first_oct_pixel)
+
+
 def read_sdb_retinal_contours(
     path: str | Path, info: SdbImageInfo,
 ) -> np.ndarray | None:
@@ -315,8 +376,7 @@ def read_sdb_retinal_contours(
     No image pixels are read, transformed, or replaced. Unsupported, incomplete,
     conflicting, or unrelated metadata simply provides no crop hint.
 
-    Anatomy IDs follow eyepy's E2E reader and Heidelberg SEG_MAPPING. Contour
-    payloads use the 16-byte legacy header or the 36-byte padded header; the
+    Contour payloads use the 16-byte legacy header or the 36-byte padded header. The
     selected frame must also have matching EDB B-scan dimensions and identity.
     """
     path = Path(path)
@@ -366,6 +426,8 @@ def read_sdb_retinal_contours(
                 if (width, height) != (info.width, info.height):
                     return None
 
+            # ILM (0) and Bruch's membrane (1) follow eyepy's Heidelberg E2E reader.
+            # https://github.com/MedVisBonn/eyepy/blob/master/src/eyepy/io/he/e2e_reader.py
             by_layer: dict[int, dict[int, list[_Record]]] = {0: {}, 1: {}}
             for record in matching:
                 if record.kind != _CONTOUR_TYPE:

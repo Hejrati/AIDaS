@@ -72,18 +72,18 @@ saved outputs** filter. **Save** and **Go to Step 2** are grouped at the bottom
 of the sidebar; the latter sends every completed folder to Step 2 batch
 segmentation, where results open in tabs named for their source folders.
 
-Step 1 displays the full raw `.sdb` image using the manual importer's original
-16-bit pixels, byte-order selection, display normalization, and crop processing.
-For supported Heidelberg CMDb files, metadata supplies the row width. The
-configured leading offset and full-view height are retained when they cover the
-file; the height grows when necessary to include the remaining file. The
-native OCT pixel offset locates a crop guide within this full view rather than
-extracting that block for display. The summary shows both the full-view settings
-and detected OCT dimensions and scan count. A matching `.edb` beside the SDB confirms
+For supported Heidelberg CMDb files, Step 1 reads the native width, height,
+16-bit encoding, and pixel offset. It places the infrared image and auxiliary
+strips above the OCT scan and aligns the scan to whole rows before cropping.
+The full-view height follows the arranged image and the summary reports both
+the view and the native OCT dimensions. A matching `.edb` beside the SDB confirms
 the dimensions only when its scan identifiers also match. Missing or mismatched
 companions are reported in the summary; `.pdb` is not needed for image dimensions.
-If the SDB contains multiple OCT scans, the first scan in series order supplies
-the crop guide; the full raw view still includes the file's other content.
+Step 1 requires exactly one OCT scan in a native SDB. If the file contains
+multiple OCT scans, the canvas offers a read-only preview. It shows the raw SDB
+view with the infrared eye image and auxiliary strips above the OCT scans.
+**Cancel** restores the previous view. **Open Read-Only** keeps the warning on
+the canvas and disables crop, save, and Step 2 handoff for that file.
 
 Opening an image proposes an editable **Auto OCT Region**. Matching EDB ILM/BM
 boundaries define a padded retinal envelope. Without usable contours, intensity
@@ -100,13 +100,9 @@ save or segment the image. The crop menu offers only **Auto OCT Region** and
 ordinary display/zoom changes preserve manual adjustments.
 
 Legacy raw SDB files without a supported native header use the configured manual
-import settings. Recognized native files with invalid headers or incomplete
-image blocks report an error before displaying the full raw view. Padding at
-the bottom of that view follows the original manual importer.
-Advanced controls remain available: width changes crop or pad the view, and
-height/offset adjustments retain their manual behavior. The reset
-buttons restore the full-view defaults when metadata is available. Undo reads the
-original SDB with the same detection before removing a saved crop.
+import settings. The width, height, offset, and byte-order controls apply to
+those files. Recognized native files with invalid headers or incomplete image
+blocks report an error. Undo reads the original SDB before removing a saved crop.
 
 After deleting generated outputs, return to Step 1 or refresh its folder list
 to process the same SDB again. Missing crop files clear the saved status and
@@ -744,24 +740,6 @@ DirectML provider DLLs stay consistent:
 python -m PyInstaller AIDaS.spec --clean
 ```
 
-### Troubleshooting: Desktop Icon Does Not Update (Windows)
-
-If `AIDaS.exe` has the new icon but the desktop shortcut still shows the old icon, Windows is using cached icon data.
-
-1. Delete the old desktop shortcut (do not delete the EXE)
-2. Run `dist/AIDaS/AIDaS.exe` once directly
-3. Create a new desktop shortcut from the new EXE
-4. If still unchanged, clear icon cache and restart Explorer:
-
-```powershell
-Stop-Process -Name explorer -Force
-Remove-Item "$env:LOCALAPPDATA\IconCache.db" -ErrorAction SilentlyContinue
-Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache*" -ErrorAction SilentlyContinue
-Start-Process explorer.exe
-```
-
-If needed, rename the EXE once (for example, `AIDaS_new.exe`) to bypass filename-based icon caching.
-
 ### Troubleshooting: `pyinstaller` not recognized (Windows PowerShell)
 
 If you see this error:
@@ -793,6 +771,13 @@ python -m PyInstaller AIDaS.spec --clean
 
 Use `python -m pip` rather than a standalone `pip` command so installation and
 the PyInstaller build use the same interpreter.
+
+## Acknowledgments
+
+Thank you to the [eyepy contributors](https://github.com/MedVisBonn/eyepy) for
+publishing their Heidelberg E2E reader. AIDaS uses its retinal layer identifiers
+for the ILM and Bruch’s membrane contours when reading matching EDB metadata.
+See the [upstream E2E reader](https://github.com/MedVisBonn/eyepy/blob/master/src/eyepy/io/he/e2e_reader.py).
 
 ## License
 

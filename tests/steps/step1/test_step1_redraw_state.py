@@ -76,7 +76,10 @@ class Step1RedrawStateTests(unittest.TestCase):
 
         scheduled[0][1]()
 
-        self.assertIn("(10, 11)  val=12", frame.status_var.value)
+        self.assertEqual(
+            frame.status_var.value,
+            "Image: 30 × 20 px (16-bit unsigned)  ·  Zoom: 50%  ·  Cursor: X 10, Y 11  ·  Pixel value: 12",
+        )
         self.assertIsNone(frame._pending_mouse_status)
         self.assertIsNone(frame._mouse_status_after_id)
 

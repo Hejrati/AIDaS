@@ -97,7 +97,8 @@ class Step1DeletedOutputsTests(unittest.TestCase):
         replacement = source.read_bytes()
         self.assertTrue(self._select_current(frame, source))
         self.assertEqual((frame._sdb_image_info.width, frame._sdb_image_info.height), (5, 7))
-        start = (frame._sdb_image_info.offset - frame.raw_import_params["offset"]) // 2
+        start = frame._crop_oct_layout[0]
+        self.assertEqual(start % frame._sdb_image_info.width, 0)
         np.testing.assert_array_equal(
             frame.raw_image.ravel()[start:start + words.size].reshape(words.shape), words
         )

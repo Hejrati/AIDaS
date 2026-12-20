@@ -14,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 
 from aidas.steps.step1_resize_raw import Step1Frame
-from aidas.utils.io_utils import read_analyze, read_raw_oct
+from aidas.utils.io_utils import read_analyze
 from aidas.utils.oct_crop import CropSuggestion
 
 from tests.support.paths import PROJECT_ROOT
@@ -124,7 +124,7 @@ class Step1AutoCropTests(unittest.TestCase):
         full.ravel()[start:start + native.size] = native.ravel()
         return full, native, (start, 32, 24)
 
-    def test_real_sdb_without_edb_draws_local_retinal_box_on_unchanged_full_view(self):
+    def test_native_sdb_without_edb_draws_local_retinal_box_on_aligned_view(self):
         native, top, bottom = curved_retina()
         rows = np.arange(native.shape[0], dtype=float)[:, None]
         # Remote, coherent intensity changes must not enlarge the retinal box.
@@ -141,11 +141,12 @@ class Step1AutoCropTests(unittest.TestCase):
         info = frame._sdb_image_info
         self.assertEqual(info.edb_status, "SDB header")
         self.assertIsNone(frame._crop_contours)
-        self.assertEqual(frame.raw_image.shape, (600, native.shape[1]))
-        manual = read_raw_oct(self.source, **frame.raw_import_params)
-        np.testing.assert_array_equal(frame.raw_image, manual)
-        np.testing.assert_array_equal(frame.image_canvas.get_image(), manual)
         pixel_start, width, _height = frame._crop_oct_layout
+        self.assertGreater(pixel_start, 0)
+        self.assertEqual(pixel_start % width, 0)
+        self.assertEqual(frame.raw_image.shape, (pixel_start // width + native.shape[0], width))
+        np.testing.assert_array_equal(frame.raw_image[pixel_start // width:], native)
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), frame.raw_image)
         columns = np.arange(width)
         first_rows = (pixel_start + np.floor(top).astype(int) * width + columns) // width
         last_rows = (pixel_start + np.ceil(bottom).astype(int) * width + columns) // width
