@@ -144,11 +144,14 @@ class StartupImportTests(unittest.TestCase):
                         app.update()
                         assert not app._aidas_defer_canvas_updates
                         assert not app._aidas_deferred_surfaces
-                        assert len(app.notebook.tabs()) == 5
-                        for index in range(5):
-                            app.notebook.select(index)
+                        assert len(app.notebook.tabs()) == 6
+                        assert app.pre_analysis.winfo_viewable()
+                        assert app._selected_workflow_index() == -1
+                        for number in range(1, 6):
+                            app.notebook.select(number)
                             app.update()
-                            assert getattr(app, f'step{index + 1}').winfo_viewable(), (mode, index)
+                            assert getattr(app, f'step{number}').winfo_viewable(), (mode, number)
+                            assert app._workflow_active_step == number - 1
                         for name in ('pyreadr', 'pandas', 'matplotlib', 'scipy'):
                             assert name not in sys.modules, name
                     finally:

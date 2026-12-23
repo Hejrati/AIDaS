@@ -20,7 +20,7 @@ from aidas.steps.step4_analyze_isez import Step4Frame
 
 
 class ImagePathStatusTests(unittest.TestCase):
-    def _status_app(self, index=4):
+    def _status_app(self, index=5):
         app = AIDaSApp.__new__(AIDaSApp)
         selection = [index]
         app.notebook = SimpleNamespace(select=lambda: selection[0], index=int)
@@ -30,6 +30,26 @@ class ImagePathStatusTests(unittest.TestCase):
             app.status.cget, "return_value", kwargs["text"],
         )
         return app, selection
+
+    def test_pre_analysis_footer_shows_saved_scan_until_selection_changes(self):
+        app, selection = self._status_app(index=0)
+        source = Path("input/study.E2E")
+        app.pre_analysis = SimpleNamespace(archive=SimpleNamespace(path=source), output=None)
+        app._refresh_image_path_status()
+        self.assertEqual(app.status.cget("text"), str(source.absolute()))
+
+        app.pre_analysis.output = Path("exports/study_scan001.sdb")
+        app._refresh_image_path_status()
+        self.assertEqual(app.status.cget("text"), "Saved and verified  ·  study_scan001.sdb")
+        selection[0] = 1
+        app._refresh_image_path_status()
+        self.assertEqual(app.status.cget("text"), "")
+        selection[0] = 0
+        app._refresh_image_path_status()
+        self.assertEqual(app.status.cget("text"), "Saved and verified  ·  study_scan001.sdb")
+        app.pre_analysis.output = None
+        app._refresh_image_path_status()
+        self.assertEqual(app.status.cget("text"), str(source.absolute()))
 
     def test_step5_footer_mirrors_each_local_status_without_changing_its_text(self):
         app, _selection = self._status_app()
@@ -77,9 +97,10 @@ class ImagePathStatusTests(unittest.TestCase):
         app._advance_workflow_progress = mock.Mock()
         expected_statuses = {
             0: "",
-            1: os.path.abspath("annotations/Light.img"),
-            2: "Elapsed: 00:00:12",
-            3: os.path.abspath("roi/_flat_LIGHT.hdr"),
+            1: "",
+            2: os.path.abspath("annotations/Light.img"),
+            3: "Elapsed: 00:00:12",
+            4: os.path.abspath("roi/_flat_LIGHT.hdr"),
         }
         for index, expected in expected_statuses.items():
             with self.subTest(step=index + 1):
@@ -90,7 +111,7 @@ class ImagePathStatusTests(unittest.TestCase):
                 self.assertEqual(app.status.cget("text"), expected)
                 variable.get.assert_not_called()
 
-        selection[0] = 4
+        selection[0] = 5
         app._refresh_image_path_status()
         self.assertEqual(app.status.cget("text"), variable.get.return_value)
 
@@ -126,7 +147,7 @@ class ImagePathStatusTests(unittest.TestCase):
 
     def test_step3_elapsed_time_only_appears_while_step3_is_selected(self):
         app = AIDaSApp.__new__(AIDaSApp)
-        selection = [2]
+        selection = [3]
         app.notebook = SimpleNamespace(select=lambda: selection[0], index=int)
         app.status = mock.Mock()
         app.status.cget.return_value = ""
@@ -137,20 +158,20 @@ class ImagePathStatusTests(unittest.TestCase):
 
         app._refresh_image_path_status("elapsed", "", "write")
         app.status.configure.assert_called_with(text="Elapsed: 00:00:09")
-        selection[0] = 3
+        selection[0] = 4
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text=os.path.abspath("roi/_flat_LIGHT.hdr"))
         variable.get.return_value = "Elapsed: 00:00:10"
         app._refresh_image_path_status("elapsed", "", "write")
         app.status.configure.assert_called_with(text=os.path.abspath("roi/_flat_LIGHT.hdr"))
 
-        for index in (0, 4):
+        for index in (0, 1, 5):
             selection[0] = index
             app.status.cget.return_value = "previous step's status"
             app._refresh_image_path_status()
             app.status.configure.assert_called_with(text="")
 
-        selection[0] = 2
+        selection[0] = 3
         variable.get.return_value = "Total elapsed: 00:00:12"
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text="Total elapsed: 00:00:12")
@@ -160,7 +181,7 @@ class ImagePathStatusTests(unittest.TestCase):
 
     def test_visible_workflow_owns_footer_and_inactive_work_cannot_replace_it(self):
         app = AIDaSApp.__new__(AIDaSApp)
-        selection = [1]
+        selection = [2]
         app.notebook = SimpleNamespace(select=lambda: selection[0], index=int)
         app.status = mock.Mock()
         app.status.cget.return_value = ""
@@ -173,7 +194,7 @@ class ImagePathStatusTests(unittest.TestCase):
         app.step2._active_batch_result_tab = "second"
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text=os.path.abspath("study-b/Light.img"))
-        selection[0] = 3
+        selection[0] = 4
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text=os.path.abspath("roi/_flat_LIGHT.hdr"))
         app.status.cget.return_value = os.path.abspath("roi/_flat_LIGHT.hdr")
@@ -185,7 +206,7 @@ class ImagePathStatusTests(unittest.TestCase):
         selection[0] = 0
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text="")
-        selection[0] = 1
+        selection[0] = 2
         app.step2.batch_segmentation_panel = object()
         app._refresh_image_path_status()
         app.status.configure.assert_called_with(text="")

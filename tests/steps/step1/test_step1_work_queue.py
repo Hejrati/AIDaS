@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from aidas.steps.step1_resize_raw import Step1Frame
+from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
 from aidas.steps.step2_annotate import Step2Frame
 from aidas.utils.io_utils import read_analyze, write_analyze
+from aidas.utils.ui_layout import COLORS
 
 
 class _ListboxStub:
@@ -438,6 +439,35 @@ class Step1WorkQueueTests(unittest.TestCase):
         self.assertEqual(frame.back_sdb_btn.state, "disabled")
         self.assertEqual(frame.next_sdb_btn.state, "disabled")
         self.assertEqual(frame.batch_segment_cropped_btn.state, "disabled")
+
+    def test_sidebar_labels_and_colors_each_problem_and_keeps_step2_disabled(self):
+        frame = self._queue_frame()
+        directory = "folder-a"
+        paths = ["folder-a/damaged.sdb", "folder-a/multiple.sdb", "folder-a/shifted.sdb", "folder-a/both.sdb"]
+        frame._sdb_directories = [directory]
+        frame._sdb_directory_files = {directory: paths}
+        frame._active_sdb_directory = directory
+        frame._rejected_sdbs = {
+            frame._path_key(paths[0]): _SdbProblem.UNREADABLE,
+            frame._path_key(paths[1]): _SdbProblem.MULTIPLE,
+            frame._path_key(paths[2]): _SdbProblem.SHIFTED,
+            frame._path_key(paths[3]): _SdbProblem.MULTIPLE_SHIFTED,
+        }
+        frame.sdb_listbox = _ListboxStub()
+        frame._populate_sdb_files(directory, select_first=True)
+
+        self.assertEqual(frame.sdb_listbox.items, [
+            "damaged.sdb (Unreadable SDB)", "multiple.sdb (Multiple OCT scans)", "shifted.sdb (Shifted OCT)",
+            "both.sdb (Multiple OCT scans, shifted OCT)",
+        ])
+        styles = dict(frame.sdb_listbox.configured_rows)
+        self.assertEqual(styles[0]["foreground"], COLORS.danger)
+        self.assertEqual(styles[1]["foreground"], COLORS.warning)
+        self.assertEqual(styles[2]["foreground"], COLORS.danger)
+        self.assertEqual(styles[3]["foreground"], COLORS.danger)
+        self.assertEqual(frame._sdb_queue_progress(), (0, 0))
+        self.assertFalse(frame._all_sdb_images_saved())
+        self.assertEqual(frame._completed_output_folders(), [])
 
     def test_navigation_preserves_crop_when_discard_is_cancelled(self):
         for command, current_file in (

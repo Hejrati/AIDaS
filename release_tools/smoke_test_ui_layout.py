@@ -230,17 +230,17 @@ def _assert_crop_split_button_geometry(step):
         "The split button has a colored outer container that distorts its silhouette."
     )
 
-    primary = COLOR_PAIRS["primary"]
+    crop_fill = COLOR_PAIRS["success_button"]
     exterior = split.cget("bg_color")
     expected_action_corners = (
         (exterior,) * 4
         if action.cget("state") == "disabled"
-        else (exterior, primary, primary, exterior)
+        else (exterior, crop_fill, crop_fill, exterior)
     )
     expected_option_corners = (
         (exterior,) * 4
         if options.cget("state") == "disabled"
-        else (primary, exterior, exterior, primary)
+        else (crop_fill, exterior, exterior, crop_fill)
     )
     assert tuple(action.cget("background_corner_colors")) == expected_action_corners, (
         "The action segment does not preserve its enabled or disabled silhouette."
@@ -383,6 +383,9 @@ def _assert_step1_canvas_actions(step, app, width, height):
 
     status = step.content_status_bar
     scrollbar = step.image_canvas._hsb
+    handoff = step.batch_segment_cropped_btn
+    assert abs(status.winfo_rooty() - handoff.winfo_rooty()) <= 1
+    assert abs(status.winfo_height() - handoff.winfo_height()) <= 1
     assert status.winfo_rootx() == step.image_canvas.winfo_rootx()
     assert status.winfo_width() == step.image_canvas.winfo_width()
     scrollbar_bottom = scrollbar.winfo_rooty() + scrollbar.winfo_height()
@@ -486,7 +489,7 @@ def _assert_step4_sidebar_actions_visible(step, width, height):
         ("Select folders for ROI", step.batch_roi_button),
         ("Previous", step.previous_roi_button),
         ("Next", step.next_roi_button),
-        ("Erase", step.clear_button),
+        ("Exclude ROI", step.roi_exclusion_button),
     ):
         assert widget.winfo_ismapped(), (
             f"Step 4 {name} is hidden at {width}x{height}."
@@ -516,7 +519,7 @@ def _assert_step4_sidebar_actions_visible(step, width, height):
     shell_bottom = shell_top + step.sidebar_shell.winfo_height()
     for name, widget in (
         ("footer", step.sidebar_footer),
-        ("Go to next image", step.next_image_button),
+        ("Go to Step 5", step.continue_to_step5_button),
         ("Auto-detect ROIs", step.auto_detect_button),
         ("Build stack", step.build_stacks_button),
     ):
@@ -552,7 +555,7 @@ def _assert_step4_sidebar_actions_visible(step, width, height):
     assert abs(previous.winfo_width() - next_button.winfo_width()) <= 1, (
         "Step 4 Previous and Next buttons do not have equal widths."
     )
-    for left, right in ((previous, step.clear_button), (step.clear_button, next_button)):
+    for left, right in ((previous, step.roi_exclusion_button), (step.roi_exclusion_button, next_button)):
         gap = right.winfo_rootx() - left.winfo_rootx() - left.winfo_width()
         assert abs(gap - LAYOUT.space_xs) <= 1, f"Unexpected Step 4 navigation gap: {gap}px."
     assert abs(previous.winfo_rootx() - navigation_row.winfo_rootx()) <= 1
@@ -639,12 +642,12 @@ def _run_smoke(interface_mode="Modern") -> int:
             assert app.style.layout("AIDaS.TNotebook.Tab"), (
                 "Classic mode must show the workflow tabs."
             )
-            assert app.notebook.index("end") == 5
+            assert app.notebook.index("end") == 6
 
         _assert_about_presentation(app)
         _assert_settings_presentation(app)
 
-        steps = (app.step1, app.step2, app.step3, app.step4, app.step5)
+        steps = (app.pre_analysis, app.step1, app.step2, app.step3, app.step4, app.step5)
         assert app.step2.ai_device_status_var.get().startswith("AI device:"), (
             "Step 2 does not expose its GPU/core execution status."
         )
@@ -678,7 +681,7 @@ def _run_smoke(interface_mode="Modern") -> int:
         # change.
         original_mode = app.interface_mode
         workflow_ids = tuple(id(step) for step in steps)
-        app.notebook.select(2)
+        app.notebook.select(app.step3)
         app.update()
         other_mode = "Classic" if original_mode == "Modern" else "Modern"
         for target_mode in (other_mode, original_mode, other_mode, original_mode):
@@ -693,7 +696,7 @@ def _run_smoke(interface_mode="Modern") -> int:
             assert tuple(id(step) for step in steps) == workflow_ids, (
                 "A live interface switch reconstructed a workflow page."
             )
-            assert app.notebook.index(app.notebook.select()) == 2, (
+            assert app.notebook.select() == str(app.step3), (
                 "A live interface switch changed the active workflow page."
             )
             if target_mode == "Classic":
@@ -719,8 +722,8 @@ def _run_smoke(interface_mode="Modern") -> int:
         for width, height in WINDOW_SIZES:
             app.geometry(f"{width}x{height}")
             app.update()
-            for step_number, step in enumerate(steps, start=1):
-                app.notebook.select(step_number - 1)
+            for step_number, step in enumerate(steps):
+                app.notebook.select(step)
                 app.update()
 
                 workspace_width = step.workspace.winfo_width()
@@ -830,8 +833,8 @@ def _run_smoke(interface_mode="Modern") -> int:
         app.update()
         dpi_scale = float(app.winfo_fpixels("1i")) / 96.0
         expected_scaled_sidebar = round(LAYOUT.sidebar_width * dpi_scale)
-        for step_number, step in enumerate(steps, start=1):
-            app.notebook.select(step_number - 1)
+        for step_number, step in enumerate(steps):
+            app.notebook.select(step)
             step._sync_scaled_layout_values()
             step._apply_workspace_layout()
             app.update()

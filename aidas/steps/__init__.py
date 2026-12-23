@@ -2,8 +2,9 @@
 
 from importlib import import_module
 
-__all__ = ["Step1Frame", "Step2Frame", "Step3Frame", "Step5Frame"]
+__all__ = ["PreAnalysisFrame", "Step1Frame", "Step2Frame", "Step3Frame", "Step5Frame"]
 _FRAME_MODULES = {
+    "PreAnalysisFrame": "pre_analysis",
     "Step1Frame": "step1_resize_raw",
     "Step2Frame": "step2_annotate",
     "Step3Frame": "step3_flatten",

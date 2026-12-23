@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import math
 import struct
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
 
 import numpy as np
 
@@ -40,6 +40,7 @@ class SdbImageInfo:
     edb_status: str = "SDB header"
     axial_spacing_mm: float | None = None
     _identity: tuple[int, ...] | None = field(default=None, repr=False)
+    scan_index: int = 0  # Zero-based, in series/slice order.
 
     def import_params(self) -> dict:
         """Return the parameters used by Step 1's existing import controls."""
@@ -55,7 +56,16 @@ class SdbImageInfo:
 @dataclass(frozen=True)
 class SdbView:
     pixels: np.ndarray
-    oct_pixel_start: int  # Word index in the composed view, independent of disk order.
+    oct_layouts: tuple[tuple[int, int, int], ...]  # Word offset, native width and height for each scan.
+    selected_position: int
+
+    @property
+    def oct_pixel_start(self) -> int:
+        return self.oct_layouts[self.selected_position][0]
+
+    @property
+    def oct_pixel_starts(self) -> tuple[int, ...]:
+        return tuple(start for start, _, _ in self.oct_layouts)
 
 
 @dataclass(frozen=True)
@@ -229,12 +239,15 @@ def _edb_confirmation(path: Path, image: _OctImage) -> tuple[str, float | None]:
         return "SDB header; EDB unreadable", None
 
 
-def detect_sdb_image(path: str | Path) -> SdbImageInfo | None:
-    """Detect a native OCT image; return None only for unrecognized raw files.
+def detect_sdb_image(
+    path: str | Path, *, scan_index: int = 0, read_companion: bool = True,
+) -> SdbImageInfo | None:
+    """Detect a native OCT frame by series/slice order, starting at index zero.
 
     A recognized but malformed CMDb file raises ValueError, so it cannot silently
     fall through to a guessed raw import. The SDB image header is authoritative;
     a bad or unrelated companion produces a diagnostic instead of changing it.
+    Folder discovery can skip the optional EDB lookup with ``read_companion=False``.
     """
     path = Path(path)
     with path.open("rb") as stream:
@@ -245,13 +258,45 @@ def detect_sdb_image(path: str | Path) -> SdbImageInfo | None:
         images = _oct_images(stream, file_size, records)
     if not images:
         raise ValueError("No supported OCT image was found in the Heidelberg SDB file.")
-    image = images[0]
-    status, spacing = _edb_confirmation(path, image)
+    if not 0 <= scan_index < len(images):
+        raise ValueError(f"OCT scan index {scan_index} is outside the {len(images)} available scans.")
+    image = images[scan_index]
+    status, spacing = _edb_confirmation(path, image) if read_companion else ("SDB header", None)
     return SdbImageInfo(
         width=image.width, height=image.height, offset=image.offset,
         frame_count=len(images), file_size=file_size,
-        edb_status=status, axial_spacing_mm=spacing, _identity=image.identity,
+        edb_status=status, axial_spacing_mm=spacing, _identity=image.identity, scan_index=scan_index,
     )
+
+
+def _checked_oct_frame(images: list[_OctImage], info: SdbImageInfo) -> _OctImage:
+    """Verify a previous selection against the current directory and header."""
+    if len(images) == info.frame_count and 0 <= info.scan_index < len(images):
+        image = images[info.scan_index]
+        if ((image.offset, image.width, image.height) == (info.offset, info.width, info.height)
+                and (info._identity is None or image.identity == info._identity)):
+            return image
+    raise ValueError("The SDB image header changed after detection; reopen it.")
+
+
+def _checked_oct_layout(stream: BinaryIO, info: SdbImageInfo):
+    file_size = stream.seek(0, 2)
+    if file_size != info.file_size:
+        raise ValueError("The SDB file changed after image detection; reopen it.")
+    records = _records(stream, file_size)
+    if records is None:
+        raise ValueError("This is not a native Heidelberg SDB image.")
+    images = _oct_images(stream, file_size, records)
+    return file_size, records, images, _checked_oct_frame(images, info)
+
+
+def iter_sdb_images(path: str | Path, info: SdbImageInfo) -> Iterator[np.ndarray]:
+    """Stream native OCT frames in series/slice order without assembling a preview."""
+    with Path(path).open("rb") as stream:
+        file_size, _, images, _ = _checked_oct_layout(stream, info)
+        for image in images:
+            payload = _read_at(stream, file_size, image.offset, image.width * image.height * 2)
+            yield np.frombuffer(payload, dtype="<u2").reshape(image.height, image.width)
 
 
 def read_sdb_pixels(
@@ -277,19 +322,7 @@ def read_sdb_pixels(
     if width <= 0 or height <= 0:
         raise ValueError("OCT width and height must be positive.")
     with Path(path).open("rb") as stream:
-        file_size = stream.seek(0, 2)
-        if file_size != info.file_size:
-            raise ValueError("The SDB file changed after image detection; reopen it.")
-        records = _records(stream, file_size)
-        if records is None:
-            raise ValueError("This is not a native Heidelberg SDB image.")
-        images = _oct_images(stream, file_size, records)
-        matching = [image for image in images
-                    if image.offset == info.offset
-                    and (image.width, image.height) == (info.width, info.height)
-                    and (info._identity is None or image.identity == info._identity)]
-        if not matching:
-            raise ValueError("The SDB image header changed after detection; reopen it.")
+        file_size, _, _, _ = _checked_oct_layout(stream, info)
         payload_end = info.offset + info.width * info.height * 2
         if offset < info.offset or offset + width * height * 2 > payload_end:
             raise ValueError("Import parameters extend outside the detected OCT pixel payload.")
@@ -312,57 +345,65 @@ def read_sdb_image(
     return read_sdb_pixels(path, info, little_endian=little_endian)
 
 
-def read_sdb_view(path: str | Path, info: SdbImageInfo) -> SdbView:
+def read_sdb_view(path: str | Path, info: SdbImageInfo, *, single_scan: bool = False) -> SdbView:
     """Compose the native raw view with row-aligned infrared and OCT pixels.
 
     Keep the container bytes and auxiliary strips for the familiar display.
     Order and padding belong to the view. The SDB retains its own layout, and
-    the OCT pixels keep their original values and row order.
+    the OCT pixels keep their original values and row order. Pad narrower scans
+    to the overview width after each row. A single-scan view uses the selected
+    frame's native width and its slice-specific or series-wide infrared image.
     """
     with Path(path).open("rb") as stream:
-        file_size = stream.seek(0, 2)
-        if file_size != info.file_size:
-            raise ValueError("The SDB file changed after image detection; reopen it.")
-        records = _records(stream, file_size)
-        if records is None:
-            raise ValueError("This is not a native Heidelberg SDB image.")
-        oct_images = _oct_images(stream, file_size, records)
-        if (not oct_images or len(oct_images) != info.frame_count
-                or (oct_images[0].width, oct_images[0].height, oct_images[0].offset)
-                != (info.width, info.height, info.offset)):
-            raise ValueError("The SDB image layout changed after detection; reopen it.")
+        file_size, records, oct_images, selected = _checked_oct_layout(stream, info)
 
         image_headers = _CHUNK.size + _IMAGE.size
-        oct_starts = [image.offset - image_headers for image in oct_images]
-        oct_chunks = set(oct_starts)
-        row_bytes = info.width * 2
-        by_start = {record.start: record for record in records}
+        oct_chunks = {image.offset - image_headers for image in oct_images}
+        displayed_images = [selected] if single_scan else oct_images
+        view_width = max(image.width for image in displayed_images)
+        row_bytes = view_width * 2
+        ir_identity = None
+        if single_scan and len(oct_images) > 1:
+            ir_identity = (*selected.identity[:-1], 0)
+            if not any(record.kind == _IMAGE_TYPE and record.identity == ir_identity for record in records):
+                # Volume acquisitions can share one infrared image at slice -1.
+                ir_identity = (*selected.identity[:-2], -1, 0)
         raw = bytearray()
         previous_end = 0
         for record in sorted(records, key=lambda item: item.start):
             raw.extend(_read_at(stream, file_size, previous_end, record.start - previous_end))
             end = record.payload + record.size
+            previous_end = end
             if record.start not in oct_chunks:
+                if (ir_identity is not None and record.kind == _IMAGE_TYPE
+                        and record.identity[-1] == 0 and record.identity != ir_identity):
+                    continue
                 if (record.kind == _IMAGE_TYPE and record.identity[-1] == 0
                         and record.size >= _IMAGE.size):
                     header = _IMAGE.unpack(_read_at(stream, file_size, record.payload, _IMAGE.size))
                     if header[1] == _INFRARED_ENCODING:
                         raw.extend(bytes(-(len(raw) + image_headers) % row_bytes))
                 raw.extend(_read_at(stream, file_size, record.start, end - record.start))
-            previous_end = end
         raw.extend(_read_at(stream, file_size, previous_end, file_size - previous_end))
 
-        # Put the first OCT pixel, rather than the record header, at column zero.
-        start_byte = len(raw) + image_headers
-        first_oct_pixel = (start_byte + (-start_byte % row_bytes)) // 2
-        for start in oct_starts:
-            record = by_start[start]
+        oct_layouts = []
+        for image in displayed_images:
+            # Align each OCT payload to column zero and preserve its row geometry.
             raw.extend(bytes(-(len(raw) + image_headers) % row_bytes))
-            raw.extend(_read_at(stream, file_size, start, _CHUNK.size + record.size))
+            raw.extend(_read_at(stream, file_size, image.offset - image_headers, image_headers))
+            oct_layouts.append((len(raw) // 2, image.width, image.height))
+            payload = _read_at(stream, file_size, image.offset, image.width * image.height * 2)
+            if image.width != view_width:
+                native = np.frombuffer(payload, dtype="<u2").reshape(image.height, image.width)
+                padded = np.zeros((image.height, view_width), dtype="<u2")
+                padded[:, :image.width] = native
+                payload = padded.tobytes()
+            raw.extend(payload)
 
     raw.extend(bytes(-len(raw) % row_bytes))
     words = np.frombuffer(raw, dtype="<u2")
-    return SdbView(words.astype(np.uint16, copy=False).reshape(-1, info.width), first_oct_pixel)
+    pixels = words.astype(np.uint16, copy=False).reshape(-1, view_width)
+    return SdbView(pixels, tuple(oct_layouts), 0 if single_scan else info.scan_index)
 
 
 def read_sdb_retinal_contours(

@@ -41,6 +41,7 @@ class ImageCanvas(ttk.Frame):
         parent,
         *,
         on_roi_change=None,
+        on_roi_start=None,
         on_mouse_move=None,
         on_line_change=None,
         on_line_finish=None,
@@ -53,6 +54,7 @@ class ImageCanvas(ttk.Frame):
 
         # Callbacks
         self._cb_roi = on_roi_change      # (x, y, w, h)
+        self._cb_roi_start = on_roi_start  # (x, y) -> bool
         self._cb_mouse = on_mouse_move    # (ix, iy, value)
         self._cb_line = on_line_change    # (points)
         self._cb_line_finish = on_line_finish  # () on double-click
@@ -596,6 +598,15 @@ class ImageCanvas(ttk.Frame):
             self._redraw()
         elif not settle_layout:
             return
+        self._emit_zoom_change()
+
+    def fit_image_region(self, roi):
+        """Fit and center a rectangle while keeping the full image scrollable."""
+        x, y, width, height = roi
+        self._cancel_pending_zoom()
+        fit = min(self.canvas.winfo_width() / width, self.canvas.winfo_height() / height)
+        self._zoom = max(0.02, min(30.0, 0.95 * fit))
+        self._redraw(focus=(x + width / 2, y + height / 2))
         self._emit_zoom_change()
 
     def _zoom_around_visible_center(self, zoom):
@@ -1747,11 +1758,12 @@ class ImageCanvas(ttk.Frame):
         else:
             # Start a new ROI
             ix, iy = self._c2i(cx, cy)
-            self._roi = (int(ix), int(iy), 1, 1)
-            self._drag = "br"
+            if self._cb_roi_start is not None and not self._cb_roi_start(ix, iy):
+                return
+            self.set_roi((int(ix), int(iy), 1, 1))
+            self._drag = "draw"
             self._drag_anchor = (cx, cy)
             self._drag_roi0 = self._roi
-            self._draw_roi()
 
     def _on_double_click(self, event):
         """Finish a polyline at the double-clicked point, without repeating it."""
@@ -1812,7 +1824,10 @@ class ImageCanvas(ttk.Frame):
         dy = (cy - self._drag_anchor[1]) / self._zoom
         ox, oy, ow, oh = self._drag_roi0
 
-        if self._drag == "move":
+        if self._drag == "draw":
+            self._roi = self._clamp_roi(min(ox, ox + dx), min(oy, oy + dy),
+                                        max(1, abs(dx) + 1), max(1, abs(dy) + 1))
+        elif self._drag == "move":
             nx, ny = ox + dx, oy + dy
             self._roi = self._clamp_roi(nx, ny, ow, oh)
         elif self._drag == "tl":

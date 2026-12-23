@@ -22,10 +22,13 @@ class WorkflowTransitionTests(unittest.TestCase):
         app._advance_workflow_progress(3)
         self.assertEqual(app._workflow_completed_steps, {1, 2})
         app.notebook = Mock()
-        app.notebook.index.return_value = 0
+        app.notebook.index.return_value = 1  # Step 1 follows Pre Analysis.
         app._refresh_image_path_status = Mock()
         app._on_workflow_tab_changed()
         app.progress_strip.set_workflow_state.assert_called_with({1, 2}, 0, None)
+        app.notebook.index.return_value = 0
+        app._on_workflow_tab_changed()
+        app.progress_strip.set_workflow_state.assert_called_with({1, 2}, -1, None)
 
     def test_cancellation_clears_prior_badges_and_stops_the_badge_flight(self):
         app = AIDaSApp.__new__(AIDaSApp)

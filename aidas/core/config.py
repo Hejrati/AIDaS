@@ -88,6 +88,7 @@ class Config:
         # the pre-v3 native shell while every processing workflow stays on the
         # current implementation.
         "interface_mode": "Modern",
+        "pre_analysis_last_e2e_path": "",
         "sdb_raw_width": 768,
         "sdb_raw_height": 1200,
         "sdb_raw_offset": 1050,

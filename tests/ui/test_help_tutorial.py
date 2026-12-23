@@ -623,7 +623,7 @@ class TutorialApplicationWiringTests(unittest.TestCase):
 
     def test_show_tutorial_starts_on_active_step_and_reuses_one_dialog(self):
         app = AIDaSApp.__new__(AIDaSApp)
-        app.notebook = self._Notebook(selected=2)
+        app.notebook = self._Notebook(selected=3)
         app._tutorial_dialog = None
         app._select_workflow_step = mock.Mock()
         existing = mock.Mock()

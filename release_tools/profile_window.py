@@ -124,10 +124,10 @@ def results_ready(grid):
 
 
 def scenes(app, image):
-    app.notebook.select(0)
+    app.notebook.select(app.step1)
     yield "empty", app.winfo_viewable
 
-    app.notebook.select(1)
+    app.notebook.select(app.step2)
     settle(app)
     frame = app.step2
     curve = 10 * np.sin(np.arange(image.shape[1]) / 200)
@@ -140,7 +140,7 @@ def scenes(app, image):
 
     yield "annotated", lambda: annotation_ready(canvas)
 
-    app.notebook.select(2)
+    app.notebook.select(app.step3)
     settle(app)
     frame = app.step3
     preview = Image.fromarray(np.uint8(np.clip(image, 0, 255))).convert("RGB")
@@ -222,7 +222,7 @@ def measure_windows(app, runs, trace):
             profile.runcall(exercise, app, ready)
             pstats.Stats(profile).sort_stats("cumulative").print_stats(25)
     if app.window_title_bar is not None:
-        app.notebook.select(0)
+        app.notebook.select(app.step1)
         settle(app)
         for run in range(1, runs + 1):
             print(json.dumps(dict(scene="resize_grip", run=run, **profile_resize_grip(app))), flush=True)

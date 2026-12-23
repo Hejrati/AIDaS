@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from aidas.canvas.image_canvas import ImageCanvas
-from aidas.steps.step1_resize_raw import Step1Frame
+from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
 from aidas.utils.io_utils import read_analyze, read_raw_oct, write_analyze
 from aidas.utils.sdb_reader import detect_sdb_image, read_sdb_view
 
@@ -114,6 +114,11 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         frame.sdb_preview_prompt_title = Mock()
         frame.sdb_preview_prompt_message = Mock()
         frame.sdb_preview_prompt_details = Mock()
+        frame.sdb_preview_scan_var = _Variable("1")
+        frame.sdb_preview_scan_picker = Mock()
+        frame.sdb_preview_scan_row = Mock()
+        frame.sdb_preview_open_btn = Mock()
+        frame.sdb_preview_continue_btn = Mock()
         frame.view_mode_var = _Variable("source")
         frame.sdb_params_summary_var = _Variable("")
         frame.bright_pixel_status_var = _Variable("")
@@ -164,9 +169,11 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         info = frame._sdb_image_info
         start, width, height = frame._crop_oct_layout
         self.assertEqual((width, height), (info.width, info.height))
-        self.assertEqual(start % width, 0)
+        view_width = frame.raw_image.shape[1]
+        row, column = divmod(start, view_width)
+        self.assertEqual(column, 0)
         np.testing.assert_array_equal(
-            frame.raw_image[start // width:start // width + height],
+            frame.raw_image[row:row + height, :width],
             words,
         )
 
@@ -590,6 +597,125 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         self.assertTrue(frame.image_canvas.roi_enabled)
         self._assert_native_words_in_full_view(frame, single_words)
 
+    def test_continue_shows_all_scans_and_only_crops_the_selected_scan(self):
+        first = np.full((5, 10), 1111, dtype=np.uint16)
+        second = np.arange(48, dtype=np.uint16).reshape(6, 8) + 3000
+        path = self.folder / "two-scans.sdb"
+        path.write_bytes(build_cmdb([
+            ir_chunk(8, 4), oct_chunk(10, 5, first, slice_id=0), oct_chunk(8, 6, second, slice_id=1),
+        ]))
+        original_bytes = path.read_bytes()
+        saved = np.full((2, 6, 8), 555, dtype=np.int16)
+        write_analyze(self.folder / "light", saved)
+        frame = self._frame()
+        directory = str(self.folder)
+        frame._sdb_directory_files[directory] = [str(path)]
+        frame._saved_output_directories.add(frame._path_key(directory))
+        frame._on_batch_segment_folders = Mock()
+
+        self.assertFalse(frame._open_raw(str(path)))
+        overview = frame.image_canvas.get_image().copy()
+        warning = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+        self.assertIn("This SDB contains 2 OCT scans", warning)
+        self.assertIsNone(frame._accepted_sdb_scan(str(path)))
+        frame.sdb_preview_continue_btn.pack.assert_called_once()
+        frame.sdb_preview_scan_picker.configure.assert_called_with(values=["1", "2"])
+        frame.sdb_preview_scan_var.set("2")
+        self.assertTrue(frame._continue_sdb_preview())
+
+        self.assertEqual(frame._accepted_sdb_scan(str(path)), 1)
+        self.assertFalse(frame._is_read_only_preview())
+        self.assertTrue(frame.image_canvas.roi_enabled)
+        self._assert_native_words_in_full_view(frame, second)
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), overview)
+        self.assertEqual(np.count_nonzero(np.all(frame.raw_image == 1111, axis=1)), 5)
+        first_layout, second_layout = frame._sdb_crop_selection.layouts
+        first_row = first_layout[0] // overview.shape[1]
+        self.assertTrue(frame._on_sdb_roi_start(1, first_row + 1))
+        self.assertEqual(frame._accepted_sdb_scan(str(path)), 0)
+        self._assert_native_words_in_full_view(frame, first)
+
+        frame.sdb_crop_picker = Mock()
+        frame.sdb_crop_picker.cget.return_value = ["Scan 1", "Scan 2"]
+        frame.image_canvas.fit_image_region = Mock()
+        frame._on_sdb_crop_scan_selected("Scan 2")
+        self.assertEqual(frame._accepted_sdb_scan(str(path)), 1)
+        frame.image_canvas.fit_image_region.assert_called_once_with(frame._sdb_scan_rectangle(second_layout))
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), overview)
+        self.assertFalse(frame._all_sdb_images_saved())
+        np.testing.assert_array_equal(read_analyze(self.folder / "light"), saved)
+        start, width, height = frame._crop_oct_layout
+        frame._source_roi = (0, 0, frame.raw_image.shape[1], frame.raw_image.shape[0])
+        self.assertFalse(frame._crop_and_scale())
+        self.warnings.assert_called_once_with(
+            "Crop outside selected scan", "Place the crop box within the selected OCT scan.",
+        )
+        self.assertEqual(frame._clamp_source_roi(*frame._source_roi), (0, start // 10, width, height))
+        frame._source_roi = (0, start // 10, width, height)
+        self.assertTrue(frame._crop_and_scale())
+        np.testing.assert_array_equal(read_analyze(self.folder / "light")[0], np.repeat(second, 3, axis=1))
+        self.assertTrue(frame._all_sdb_images_saved())
+        frame._send_cropped_folders_to_step2()
+        frame._on_batch_segment_folders.assert_called_once_with([directory])
+        self.assertEqual(path.read_bytes(), original_bytes)
+        self.assertTrue(frame._reset())
+        np.testing.assert_array_equal(frame.image_canvas.get_image(), overview)
+        self.assertEqual(frame._source_roi_bounds(), (0, start // 10, width, start // 10 + height))
+
+    def test_continue_rechecks_horizontal_shift_in_the_chosen_scan(self):
+        _source, shifted = self._positioned_retina("right")
+        height, width = shifted.shape
+        flat = np.full_like(shifted, 2000)
+        path = self.folder / "two-scans.sdb"
+        path.write_bytes(build_cmdb([
+            oct_chunk(width, height, flat, slice_id=0), oct_chunk(width, height, shifted, slice_id=1),
+        ]))
+        frame = self._frame()
+        self.assertFalse(frame._open_raw(str(path)))
+        self.assertIs(frame._rejected_sdbs[frame._path_key(path)], _SdbProblem.MULTIPLE_SHIFTED)
+        warning = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+        self.assertIn("This SDB contains 2 OCT scans", warning)
+        self.assertIn("In scan 2, the OCT pixels are shifted to the right", warning)
+        frame.sdb_preview_scan_var.set("2")
+
+        self.assertFalse(frame._continue_sdb_preview())
+
+        self.assertIsNone(frame._accepted_sdb_scan(str(path)))
+        self.assertFalse(frame.image_canvas.roi_enabled)
+        self.assertFalse(frame._crop_and_scale())
+        self.assertFalse((self.folder / "light.img").exists())
+        message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+        self.assertIn("This SDB contains 2 OCT scans", message)
+        self.assertIn("In scan 2, the OCT pixels are shifted to the right", message)
+        frame.sdb_preview_scan_var.set("1")
+        self.assertTrue(frame._continue_sdb_preview())
+        self._assert_native_words_in_full_view(frame, flat)
+        shifted_layout = frame._sdb_crop_selection.layouts[1]
+        shifted_top = shifted_layout[0] // frame.raw_image.shape[1]
+        frame.sdb_crop_picker_notice = Mock()
+        self.assertFalse(frame._on_sdb_roi_start(1, shifted_top + 1))
+        self.assertEqual(frame._accepted_sdb_scan(str(path)), 0)
+        frame.sdb_crop_picker_notice.configure.assert_called_once_with(
+            text="Scan 2 is shifted and can only be viewed.",
+        )
+
+    def test_multiscan_with_every_scan_shifted_only_offers_read_only(self):
+        _source, shifted = self._positioned_retina("right")
+        height, width = shifted.shape
+        path = self.folder / "both-shifted.sdb"
+        path.write_bytes(build_cmdb([
+            oct_chunk(width, height, shifted, slice_id=0), oct_chunk(width, height, shifted, slice_id=1),
+        ]))
+        frame = self._frame()
+        frame.read_only_warning = Mock()
+        self.assertFalse(frame._open_raw(str(path)))
+        frame.sdb_preview_continue_btn.pack.assert_not_called()
+        message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
+        self.assertIn("horizontal shift was detected in 2 of those scans", message)
+        self.assertTrue(frame._resolve_sdb_preview(True))
+        banner = frame.read_only_warning.configure.call_args.kwargs["text"]
+        self.assertIn("2 OCT scans · Horizontal shift detected", banner)
+
     def test_intact_vertical_positions_and_centered_padding_stay_editable(self):
         for direction in ("top", "bottom", "center"):
             with self.subTest(direction=direction):
@@ -603,6 +729,84 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                 self.assertTrue(frame.image_canvas.roi_enabled)
                 frame.sdb_preview_prompt.place.assert_not_called()
                 self._assert_native_words_in_full_view(frame, words)
+
+    def test_read_only_file_is_skipped_and_does_not_block_step2(self):
+        problem, _words = self._positioned_retina("right")
+        good_dir = self.folder / "good"
+        good_dir.mkdir()
+        good, _words = self._legacy_source()
+        good = good.rename(good_dir / good.name)
+        saved = np.ones((2, 3, 4), dtype=np.int16)
+        write_analyze(self.folder / "light", saved)
+        write_analyze(good_dir / "light", saved)
+        frame = self._frame()
+        frame._sdb_directory_files = {str(self.folder): [str(problem)], str(good_dir): [str(good)]}
+        frame._saved_output_directories.update(frame._path_key(d) for d in frame._sdb_directory_files)
+        frame._on_batch_segment_folders = Mock()
+        self.assertFalse(frame._open_raw(str(problem)))
+        self.assertTrue(frame._resolve_sdb_preview(True))
+
+        self.assertEqual(frame._sdb_queue_progress(), (1, 1))
+        self.assertTrue(frame._all_sdb_images_saved())
+        frame._send_cropped_folders_to_step2()
+        frame._on_batch_segment_folders.assert_called_once_with([str(good_dir)])
+        np.testing.assert_array_equal(read_analyze(self.folder / "light"), saved)
+
+    def test_mixed_folder_needs_a_crop_from_the_retained_file_before_handoff(self):
+        good, _words = self._native_source("good")
+        bad = self.folder / "damaged.sdb"
+        bad.write_bytes(b"CMDb")
+        write_analyze(self.folder / "light", np.zeros((2, 3, 4), dtype=np.int16))
+        directory = str(self.folder)
+        frame = self._frame()
+        frame._sdb_directory_files[directory] = [str(bad), str(good)]
+        frame._saved_output_directories.add(frame._path_key(directory))
+        frame._on_batch_segment_folders = Mock()
+        self.assertFalse(frame._open_raw(str(bad)))
+        self.assertIn(frame._path_key(bad), frame._rejected_sdbs)
+
+        self.assertEqual(frame._sdb_queue_progress(), (0, 1))
+        frame._send_cropped_folders_to_step2()
+        frame._on_batch_segment_folders.assert_not_called()
+        self.assertTrue(frame._open_raw(str(good)))
+        self.assertIsNotNone(frame.raw_image)
+        self.assertTrue(frame._crop_and_scale())
+        frame._send_cropped_folders_to_step2()
+        frame._on_batch_segment_folders.assert_called_once_with([directory])
+
+    def test_handoff_preserves_both_healthy_crops_from_one_folder_with_a_skipped_file(self):
+        first, _words = self._native_source("first", words=np.full((6, 8), 1100, dtype=np.uint16))
+        second, _words = self._native_source("second", words=np.full((6, 8), 2200, dtype=np.uint16))
+        bad = self.folder / "broken.sdb"
+        bad.write_bytes(b"CMDb")
+        directory = str(self.folder)
+        frame = self._frame()
+        frame._sdb_directory_files[directory] = [str(bad), str(first), str(second)]
+        frame._on_batch_segment_folders = Mock()
+        for source in (first, second):
+            self.assertTrue(frame._open_raw(str(source)))
+            start, width, height = frame._crop_oct_layout
+            frame._source_roi = (0, start // width, width, height)
+            self.assertTrue(frame._crop_and_scale())
+
+        self.assertFalse(frame._open_raw(str(bad)))
+        self.assertEqual(frame._sdb_queue_progress(), (2, 2))
+        self.assertTrue(frame._all_sdb_images_saved())
+        frame._send_cropped_folders_to_step2()
+
+        frame._on_batch_segment_folders.assert_called_once()
+        folders, = frame._on_batch_segment_folders.call_args.args
+        self.assertEqual(len(set(folders)), 2)
+        crops = [read_analyze(Path(folder) / "light")[0] for folder in folders]
+        crops.sort(key=lambda crop: int(crop[0, 0]))
+        for crop, value in zip(crops, (1100, 2200)):
+            np.testing.assert_array_equal(crop, np.full((6, 24), value, dtype=np.int16))
+        marked = Path(folders[0]) / "Light_MARKED.img"
+        marked.write_bytes(b"existing segmentation")
+        frame._send_cropped_folders_to_step2()
+        self.assertEqual(frame._on_batch_segment_folders.call_count, 2)
+        self.assertEqual(frame._on_batch_segment_folders.call_args.args, (folders,))
+        self.assertEqual(marked.read_bytes(), b"existing segmentation")
 
     def test_native_edge_marker_does_not_make_intact_scan_read_only(self):
         source, words = self._wrap_retina(0)
@@ -641,6 +845,8 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                     self.assertIn("horizontal", title.casefold())
                     message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
                     self.assertIn(f"shifted to the {direction}", message)
+                    frame.sdb_preview_continue_btn.pack.assert_not_called()
+                    self.assertFalse(frame._continue_sdb_preview())
                     np.testing.assert_array_equal(frame.image_canvas.get_image(), expected)
                     self.assertTrue(frame._resolve_sdb_preview(True))
                     np.testing.assert_array_equal(frame.image_canvas.get_image(), expected)
@@ -725,7 +931,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         saved = np.arange(12, dtype=np.int16).reshape(3, 4)
         write_analyze(self.folder / "light", np.stack([saved, saved]))
         directory = str(self.folder)
-        for source, inline in ((multiple, False), (padded, True), (wrapped, True)):
+        for source in (multiple, padded, wrapped):
             with self.subTest(source=source.name):
                 frame = self._frame()
                 frame._sdb_directory_files[directory] = [str(source)]
@@ -736,15 +942,10 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                 frame._send_cropped_folders_to_step2()
 
                 frame._on_batch_segment_folders.assert_not_called()
-                if inline:
-                    self.warnings.assert_not_called()
-                    frame.sdb_preview_prompt.place.assert_called_once()
-                    title = frame.sdb_preview_prompt_title.configure.call_args.kwargs["text"]
-                    self.assertIn("horizontal", title.casefold())
-                else:
-                    frame.sdb_preview_prompt.place.assert_not_called()
-                    self.warnings.assert_called_once()
-                    self.assertIn(source.name, str(self.warnings.call_args))
+                self.warnings.assert_called_once()
+                frame.sdb_preview_prompt.place.assert_not_called()
+                self.assertIn(frame._path_key(source), frame._rejected_sdbs)
+                self.assertEqual(frame._sdb_queue_progress(), (0, 0))
 
     def test_native_to_legacy_navigation_uses_configured_raw_defaults(self):
         native, _expected_native = self._native_source()

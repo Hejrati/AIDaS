@@ -68,11 +68,11 @@ def main():
                 started = time.perf_counter()
                 profile.enable()
                 for _ in range(3):
-                    for index in range(5):
-                        app.notebook.select(index)
+                    for tab in app.notebook.tabs():
+                        app.notebook.select(tab)
                         app.update()
                 profile.disable()
-                print(f"{label}, 15 selections: {time.perf_counter() - started:.3f}s")
+                print(f"{label}, {3 * len(app.notebook.tabs())} selections: {time.perf_counter() - started:.3f}s")
                 pstats.Stats(profile).sort_stats("cumulative").print_stats(18)
             for name, show, attribute in (
                 ("About", app._show_about, "_about_dialog"),

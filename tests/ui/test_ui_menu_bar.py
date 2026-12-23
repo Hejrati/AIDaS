@@ -373,6 +373,7 @@ class MenuBarTests(unittest.TestCase):
         bar = ApplicationMenuBar.__new__(ApplicationMenuBar)
         bar._appearance_modes = ("System", "Light", "Dark")
         bar._current_appearance = "Dark"
+        bar._browse_e2e_command = lambda: calls.append("e2e")
         bar._browse_sdb_command = lambda: calls.append("browse")
         bar._tutorial_command = lambda: calls.append("tutorial")
         bar._check_updates_command = lambda: calls.append("updates")
@@ -384,7 +385,8 @@ class MenuBarTests(unittest.TestCase):
         help_items = bar._items_for("Help")
         view_items = bar._items_for("View")
         file_items[0].command()
-        file_items[2].command()
+        file_items[1].command()
+        file_items[3].command()
         help_items[0].command()
         help_items[2].command()
         help_items[4].command()
@@ -392,7 +394,7 @@ class MenuBarTests(unittest.TestCase):
 
         self.assertEqual(
             calls,
-            ["browse", "exit", "tutorial", "updates", "about", "Dark"],
+            ["e2e", "browse", "exit", "tutorial", "updates", "about", "Dark"],
         )
         self.assertEqual(
             [item.label for item in help_items],
@@ -511,6 +513,7 @@ class MenuRenderingTests(unittest.TestCase):
             interface_modes=("Modern", "Classic"),
             current_interface="Modern",
             set_interface_command=self.invoked.append,
+            browse_e2e_command=lambda: self.invoked.append("e2e"),
             browse_sdb_command=lambda: self.invoked.append("browse"),
             check_updates_command=lambda: None,
             about_command=lambda: None,

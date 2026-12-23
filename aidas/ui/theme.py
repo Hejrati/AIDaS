@@ -516,6 +516,7 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         background=[("selected", color("primary"))],
         foreground=[("selected", color("on_primary"))],
     )
+    style.configure("E2ESeries.Treeview", rowheight=22)
     style.layout("Step4ROI.Treeview.Item", [
         ("Treeitem.padding", {"sticky": "nswe", "children": [
             ("Treeitem.image", {"sticky": ""}),

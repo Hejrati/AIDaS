@@ -60,8 +60,45 @@ conda activate aidas
 ```
 
 ## 5. Input Data Requirements
-Step 1 currently expects:
-- A parent directory containing one or more nested folders with `.sdb` files
+
+### Pre Analysis
+
+Use **Pre Analysis** to convert one OCT scan from a Heidelberg CMDb `.e2e`
+archive. If you already have `.sdb` files, go directly to **Step 1**.
+
+1. Choose an archive with the green folder button or paste its path and press
+   **Enter**. AIDaS remembers the last E2E path you opened. After a restart,
+   press **Enter** or **Refresh** to load it. **Home** clears the saved path
+   and preview.
+2. Select a row in the sidebar by series ID and scan count. Use the arrows
+   or slider above the canvas to select an OCT scan. The combined preview
+   shows the infrared image above the OCT. You can also inspect either
+   image separately.
+3. Select **Convert to SDB** and save under a new name, preferably in a
+   separate output folder. Existing files are protected. After verification,
+   **Convert to SDB** becomes inactive and **Go to Step 1** turns green.
+   Select it to open the saved scan for cropping, or choose a different
+   scan to convert it.
+
+The converter copies the original 16-bit OCT, its infrared image, and three
+auxiliary image records from the E2E. These must belong to the same series
+and use the selected slice or its shared infrared record. Missing or
+ambiguous companions prevent conversion. Preview scaling never changes
+the exported bytes. The output contains a single scan and omits unrelated
+records and other scans in the archive.
+
+AIDaS uses the source IDs, zeroes the reserved directory bytes, verifies
+all five image records against the E2E, and reads back the saved file.
+An independently exported SDB can have different container bytes even
+when all image data is identical.
+
+The supported single-scan layout is based on the four paired exports in
+`Examples/E2Es and sdbs`. Run `python -m unittest tests.data.test_e2e_converter`
+to check the local pairs when available and the synthetic fixtures.
+
+### Step 1
+
+Choose a folder containing `.sdb` files directly or in nested folders.
 
 Step 1 lists those folders as a work queue. Select a folder, then select and
 crop each SDB image inside it; the first image is selected and previewed when a
@@ -79,11 +116,24 @@ The full-view height follows the arranged image and the summary reports both
 the view and the native OCT dimensions. A matching `.edb` beside the SDB confirms
 the dimensions only when its scan identifiers also match. Missing or mismatched
 companions are reported in the summary; `.pdb` is not needed for image dimensions.
-Step 1 requires exactly one OCT scan in a native SDB. If the file contains
-multiple OCT scans, the canvas offers a read-only preview. It shows the raw SDB
-view with the infrared eye image and auxiliary strips above the OCT scans.
-**Cancel** restores the previous view. **Open Read-Only** keeps the warning on
-the canvas and disables crop, save, and Step 2 handoff for that file.
+Double-click a multi-scan SDB in the sidebar to open its warning over the full
+image. Choose a scan under **Scan to analyze** and select the green
+**Continue** button to keep all scans visible and crop within the selected
+scan. Use the **Crop scan** selector on the canvas to jump to another scan, or
+start drawing the crop box directly on it. The warning gives the scan count and
+reports any detected horizontal shift.
+**Open Read-Only** shows all scans for inspection, and **Cancel** restores the
+previous view. A scan with a detected horizontal shift remains read-only.
+
+Step 1 labels shifted OCT and unreadable SDB files in red and multi-scan SDBs
+without detected shifts in orange. A multi-scan file with a detected shift shows
+both problems in red. Step 1 skips flagged files automatically. If you use
+**Continue** on a multi-scan file and save a crop from the selected scan, that
+crop goes to Step 2 with the healthy images. **Go to Step 2** is available once
+every healthy image has a saved crop and there is at least one crop to analyze.
+If a folder contains several SDBs and one is flagged, save each included crop in
+the current session so Step 1 can match it to its source. When multiple crops
+from that folder go to Step 2, each gets its own `<filename>.crop` output folder.
 
 Opening an image proposes an editable **Auto OCT Region**. Matching EDB ILM/BM
 boundaries define a padded retinal envelope. Without usable contours, intensity
@@ -582,7 +632,7 @@ aidas/
 |-- canvas/                Reusable image display and annotation canvas
 |-- core/                  Preferences and single-instance lifecycle
 |-- services/              Update discovery, download, installation, and update UI
-|-- steps/                 The five OCT workflow screens
+|-- steps/                 Optional Pre Analysis and five OCT workflow screens
 |-- ui/                    Centralized theme, appearance, and shared UI components
 `-- utils/                 Shared filesystem, image, I/O, logging, and UI helpers
 ```
@@ -590,12 +640,12 @@ aidas/
 The **View > Interface** menu and **Settings > General** let users choose
 **Modern** or **Classic**. **System**, **Light**, and **Dark** remain in that
 same interface menu and are enabled only while Modern is selected. Classic
-restores the native title/menu bars, visible five-step tabs, compact status bar,
-flat controls, and the original fixed-light v2 palette; the saved Modern
+restores the native title/menu bars, visible workflow tabs, compact status bar,
+flat controls, and the original fixed-light v2 palette. The saved Modern
 appearance is retained while Classic is active. Interface changes take effect
-immediately without reconstructing the active Step 1–5 workflow objects.
+immediately while retaining the open archive and active workflow.
 
-Both modes instantiate the same Step 1–5 classes and callbacks. Shared colors,
+Both modes instantiate the same workflow classes and callbacks. Shared colors,
 spacing, typography, and component styling live under `aidas/ui/`, so visual
 changes remain separate from workflow backends. Keep new UI styling in that
 package and reuse its components throughout the application.

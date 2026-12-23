@@ -578,6 +578,7 @@ class ApplicationMenuBar(ctk.CTkFrame):
         appearance_modes: Sequence[str],
         current_appearance: str,
         set_appearance_command: Callable[[str], None],
+        browse_e2e_command: Callable[[], None],
         browse_sdb_command: Callable[[], None],
         check_updates_command: Callable[[], None],
         about_command: Callable[[], None],
@@ -604,6 +605,7 @@ class ApplicationMenuBar(ctk.CTkFrame):
         self._interface_modes = tuple(str(mode) for mode in interface_modes)
         self._current_interface = self._canonical_interface(current_interface)
         self._set_interface_command = set_interface_command
+        self._browse_e2e_command = browse_e2e_command
         self._browse_sdb_command = browse_sdb_command
         self._check_updates_command = check_updates_command
         self._about_command = about_command
@@ -778,6 +780,7 @@ class ApplicationMenuBar(ctk.CTkFrame):
     def _items_for(self, menu_name: str) -> tuple[_MenuItem, ...]:
         if menu_name == "File":
             return (
+                _MenuItem("command", "Open E2E...", self._browse_e2e_command),
                 _MenuItem("command", "Browse SDB Parent Directory", self._browse_sdb_command),
                 _MenuItem("separator"),
                 _MenuItem("command", "Exit", self._exit_command),

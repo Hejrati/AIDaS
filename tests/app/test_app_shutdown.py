@@ -35,6 +35,8 @@ class AppStatusShutdownTests(unittest.TestCase):
         app.interface_mode = mode
         app._build_status_surface("")
         app.notebook = ttk.Notebook(app)
+        app.pre_analysis = ctk.CTkFrame(app.notebook)
+        app.notebook.add(app.pre_analysis)
         for _ in range(2):
             app.notebook.add(ctk.CTkFrame(app.notebook))
         app.step3 = Step3Frame.__new__(Step3Frame)

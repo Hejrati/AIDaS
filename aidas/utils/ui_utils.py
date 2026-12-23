@@ -455,6 +455,7 @@ def directory_row(
     browse_tooltip="Browse folder",
     home_tooltip="Reset folder",
     refresh_tooltip="Refresh",
+    gap=LAYOUT.space_xs,
 ):
     """Create a Step-1-style directory entry row with shared icon buttons."""
     row = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=0)
@@ -468,7 +469,7 @@ def directory_row(
         fg_color=COLOR_PAIRS["surface_elevated"],
         text_color=COLOR_PAIRS["text"],
     )
-    entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+    entry.pack(side="left", fill="x", expand=True, padx=(0, gap))
 
     # Keep fractional radii and strokes at display scales such as 125%.
     button_shape = {
@@ -484,11 +485,11 @@ def directory_row(
         "home": None,
         "refresh": None,
     }
-    buttons["browse"].pack(side="left", padx=(0, 4))
+    buttons["browse"].pack(side="left", padx=(0, gap))
 
     if home_command is not None:
         buttons["home"] = icon_button(row, owner, ICON_HOME, home_command, tooltip=home_tooltip, **button_shape)
-        buttons["home"].pack(side="right", padx=(4, 4))
+        buttons["home"].pack(side="right", padx=(gap, LAYOUT.space_xs))
 
     if refresh_command is not None:
         buttons["refresh"] = icon_button(row, owner, ICON_REFRESH, refresh_command, tooltip=refresh_tooltip, **button_shape)
@@ -958,6 +959,7 @@ class ScrollableSidebar(ctk.CTkFrame):
         self._middle_drag_target = self.canvas
         self._scrollbar_visible = False
         self._scrollbar_hide_after_id = None
+        self._scroll_refresh_jobs = ()
         self._refreshing = False
 
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
@@ -1066,9 +1068,22 @@ class ScrollableSidebar(ctk.CTkFrame):
             self._refreshing = False
 
     def queue_refresh(self):
-        self.after_idle(lambda: self.refresh_scrollregion(settle=True))
-        self.after(20, lambda: self.refresh_scrollregion(settle=True))
-        self.after(120, lambda: self.refresh_scrollregion(settle=True))
+        self._cancel_scroll_refresh()
+
+        def refresh():
+            self.refresh_scrollregion(settle=True)
+
+        self._scroll_refresh_jobs = (self.after_idle(refresh), self.after(20, refresh), self.after(120, refresh))
+
+    def _cancel_scroll_refresh(self):
+        for job in self._scroll_refresh_jobs:
+            self.after_cancel(job)
+        self._scroll_refresh_jobs = ()
+
+    def destroy(self):
+        self._cancel_scroll_refresh()
+        self._cancel_scrollbar_hide()
+        super().destroy()
 
     def _clamp_yview(self, bbox):
         viewport_height = max(1, self.canvas.winfo_height())
@@ -1269,6 +1284,7 @@ class CollapsibleSection(ctk.CTkFrame):
         )
         self.title = title
         self.expanded = bool(expanded)
+        self._restore_pack_expand = False
         self._indicator_images = {}
         self._indicator_palette = None
         self.header = ctk.CTkButton(
@@ -1314,6 +1330,11 @@ class CollapsibleSection(ctk.CTkFrame):
             self._body_container.pack(fill="both", expand=True, padx=2, pady=(0, 8))
         else:
             self._body_container.pack_forget()
+            self._restore_pack_expand = (
+                self.winfo_manager() == "pack" and self.tk.getboolean(self.pack_info()["expand"])
+            )
+        if self._restore_pack_expand:
+            self.pack_configure(expand=self.expanded)
         self._sync_header()
         self._queue_sidebar_refresh()
 

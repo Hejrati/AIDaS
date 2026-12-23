@@ -751,10 +751,11 @@ class WorkflowNavigationTests(unittest.TestCase):
                         panel._scan_done.assert_called_once_with(*payload)
                     panel.after.assert_not_called()
 
-    def test_header_names_all_five_workflow_steps(self):
+    def test_header_starts_with_pre_analysis_before_five_numbered_steps(self):
         self.assertEqual(
             WorkflowHeader.DEFAULT_STEPS,
             (
+                "Pre Analysis",
                 "1  Load & Crop",
                 "2  Segment",
                 "3  Flatten",

@@ -104,6 +104,7 @@ class ClassicApplicationMenuTests(unittest.TestCase):
             appearance_modes=("System", "Light", "Dark"),
             current_appearance="dark",
             set_appearance_command=callback("appearance"),
+            browse_e2e_command=callback("e2e"),
             browse_sdb_command=callback("browse"),
             settings_command=callback("settings"),
             check_updates_command=callback("updates"),
@@ -130,7 +131,7 @@ class ClassicApplicationMenuTests(unittest.TestCase):
         )
         self.assertEqual(
             [item[1].get("label") for item in menu.file_menu.items],
-            ["Browse SDB Parent Directory", "Settings...", None, "Exit"],
+            ["Open E2E...", "Browse SDB Parent Directory", "Settings...", None, "Exit"],
         )
         self.assertEqual(
             [item[1]["label"] for item in menu.view_menu.items],
@@ -212,7 +213,8 @@ class ClassicApplicationMenuTests(unittest.TestCase):
         command_items = (
             menu.file_menu.items[0],
             menu.file_menu.items[1],
-            menu.file_menu.items[3],
+            menu.file_menu.items[2],
+            menu.file_menu.items[4],
             menu.help_menu.items[0],
             menu.help_menu.items[2],
             menu.help_menu.items[4],
@@ -223,6 +225,7 @@ class ClassicApplicationMenuTests(unittest.TestCase):
         self.assertEqual(
             self.calls,
             [
+                ("e2e",),
                 ("browse",),
                 ("settings",),
                 ("exit",),

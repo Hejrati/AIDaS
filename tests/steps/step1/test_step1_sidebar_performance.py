@@ -10,11 +10,12 @@ import customtkinter as ctk
 import numpy as np
 from scipy.signal import find_peaks
 
-from aidas.steps.step1_resize_raw import Step1Frame
+from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
 from aidas.utils.bright_pixels import _occupied_intensities, detect_bright_pixels_in_bands
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, find_sdb_directories
 from aidas.utils.worker_polling import WorkerCompletionGuard
 from aidas.utils.oct_crop import _transition_peaks
+from tests.support.sdb_fixture import build_cmdb, oct_chunk
 
 
 class PreviewEquivalenceTests(unittest.TestCase):
@@ -78,7 +79,7 @@ class SidebarScanTests(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         events = queue.Queue()
         worker_threads = []
-        result = ({"old": ["old/image.sdb"]}, set(), [])
+        result = ({"old": ["old/image.sdb"]}, set(), [], {})
 
         def scan(_root, _cancelled):
             worker_threads.append(threading.get_ident())
@@ -110,7 +111,7 @@ class SidebarScanTests(unittest.TestCase):
     def test_cancelled_or_changed_root_never_publishes_a_stale_queue(self):
         frame = self._frame()
         events = queue.Queue()
-        events.put(({"stale": []}, set(), []))
+        events.put(({"stale": []}, set(), [], {}))
         cancelled = frame._sdb_scan_cancel = threading.Event()
         frame._sdb_scan_pending = True
         frame._sdb_scan_after_id = "scan-poll"
@@ -178,7 +179,7 @@ class SidebarScanTests(unittest.TestCase):
         events = queue.Queue()
         for _ in range(4):
             frame._poll_sdb_scan(events, cancelled, "root", None, True)
-        events.put(({"valid": ["valid/image.sdb"]}, set(), []))
+        events.put(({"valid": ["valid/image.sdb"]}, set(), [], {}))
         frame._poll_sdb_scan(events, cancelled, "root", None, True)
         self.assertEqual(frame._sdb_directory_files, {"valid": ["valid/image.sdb"]})
         self.assertFalse(frame._sdb_scan_pending)
@@ -210,13 +211,65 @@ class SidebarScanTests(unittest.TestCase):
             (root / "A.SDB").touch()
             (root / "light.hdr").touch()
             (root / "light.img").touch()
-            files, saved, errors = Step1Frame._scan_sdb_directory(root, threading.Event())
+            files, saved, errors, flagged = Step1Frame._scan_sdb_directory(root, threading.Event())
             self.assertEqual(files[str(root)], [str(root / "A.SDB"), str(root / "b.sdb")])
             self.assertEqual(saved, {Step1Frame._path_key(root)})
             self.assertEqual(errors, [])
+            self.assertEqual(flagged, {})
             cancelled = threading.Event()
             cancelled.set()
             self.assertEqual(find_sdb_directories(root, cancel_event=cancelled)[0], {})
+
+    def test_scan_flags_malformed_multiscan_and_shifted_before_opening(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            words = np.full((80, 100), 9950, dtype=np.uint16)
+            (root / "single.sdb").write_bytes(build_cmdb([oct_chunk(100, 80, words)]))
+            (root / "legacy.sdb").write_bytes(bytes(range(128)))
+            (root / "malformed.sdb").write_bytes(b"CMDb")
+            (root / "multiple.sdb").write_bytes(build_cmdb([oct_chunk(7, 3), oct_chunk(7, 3, slice_id=2)]))
+            words[:, :24] = 65535
+            (root / "shift.sdb").write_bytes(build_cmdb([oct_chunk(100, 80, words)]))
+            (root / "multiple-shifted.sdb").write_bytes(build_cmdb([
+                oct_chunk(7, 3), oct_chunk(100, 80, words, slice_id=2),
+            ]))
+
+            with patch("aidas.utils.sdb_reader._edb_confirmation") as read_metadata:
+                files, _, _, flagged = Step1Frame._scan_sdb_directory(root, threading.Event())
+
+            self.assertEqual(len(files[str(root)]), 6)
+            self.assertEqual(flagged, {
+                Step1Frame._path_key(root / "malformed.sdb"): _SdbProblem.UNREADABLE,
+                Step1Frame._path_key(root / "multiple.sdb"): _SdbProblem.MULTIPLE,
+                Step1Frame._path_key(root / "multiple-shifted.sdb"): _SdbProblem.MULTIPLE_SHIFTED,
+                Step1Frame._path_key(root / "shift.sdb"): _SdbProblem.SHIFTED,
+            })
+            read_metadata.assert_not_called()
+
+    def test_rescan_restores_repaired_files_and_previews_an_unflagged_file(self):
+        frame = self._frame()
+        paths = ["root/multiple.sdb", "root/repaired.sdb"]
+        multiple, repaired = map(Step1Frame._path_key, paths)
+        frame._rejected_sdbs = {repaired: _SdbProblem.UNREADABLE}
+        frame._sdb_files = paths
+        frame.sdb_listbox = Mock()
+        frame.sdb_listbox.curselection.return_value = (0,)
+        events = queue.Queue()
+        events.put(({"root": paths}, set(), [], {multiple: _SdbProblem.MULTIPLE}))
+
+        frame._poll_sdb_scan(events, threading.Event(), "root", None, True)
+
+        self.assertEqual(frame._rejected_sdbs, {multiple: _SdbProblem.MULTIPLE})
+        self.assertEqual(frame._individual_crop_directories, {Step1Frame._path_key("root")})
+        frame.sdb_listbox.selection_set.assert_called_once_with(1)
+        frame._preview_selected_sdb.assert_called_once()
+
+        frame._preview_selected_sdb.reset_mock()
+        events.put(({"root": paths}, set(), [], {
+            multiple: _SdbProblem.MULTIPLE, repaired: _SdbProblem.SHIFTED,
+        }))
+        frame._poll_sdb_scan(events, threading.Event(), "root", None, True)
+        frame._preview_selected_sdb.assert_not_called()
 
     def test_folder_switch_changes_only_two_list_rows_and_keeps_completion_colors(self):
         root = ctk.CTk()

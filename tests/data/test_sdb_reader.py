@@ -11,8 +11,10 @@ import numpy as np
 from aidas.utils.io_utils import read_raw_oct
 from aidas.utils.sdb_reader import (
     detect_sdb_image,
+    iter_sdb_images,
     read_sdb_image,
     read_sdb_pixels,
+    read_sdb_view,
 )
 
 from tests.support.sdb_fixture import build_cmdb, ir_chunk, metadata_chunk, oct_chunk
@@ -61,6 +63,54 @@ class SdbReaderTests(unittest.TestCase):
         ])
         self.assertEqual((info.width, info.height, info.frame_count), (6, 3, 3))
         self.assertEqual(read_sdb_image(self.path, info).shape, (3, 6))
+
+    def test_selected_scan_view_keeps_its_own_width_pixels_and_infrared(self):
+        first_words = np.full((4, 6), 12345, dtype="<u2")
+        second_words = np.arange(35, dtype="<u2").reshape(5, 7) + 54321
+        slice_ir = bytes([179]) * 56
+        shared_ir = bytes([201]) * 56
+        first_info = self.write([
+            oct_chunk(7, 5, words=second_words, slice_id=2),
+            ir_chunk(14, 4, values=list(slice_ir), slice_id=2),
+            ir_chunk(14, 4, values=list(shared_ir), slice_id=-1),
+            oct_chunk(6, 4, words=first_words, slice_id=0),
+        ])
+        self.write_edb([metadata_chunk(7, 5, slice_id=2)])
+        second_info = detect_sdb_image(self.path, scan_index=1)
+        self.assertEqual((second_info.scan_index, second_info.frame_count), (1, 2))
+        self.assertEqual(second_info.edb_status, "SDB/EDB confirmed")
+        streamed_first, streamed_second = iter_sdb_images(self.path, second_info)
+        np.testing.assert_array_equal(streamed_first, first_words)
+        np.testing.assert_array_equal(streamed_second, second_words)
+
+        for info, words, other, infrared, other_ir in (
+            (first_info, first_words, second_words, shared_ir, slice_ir),
+            (second_info, second_words, first_words, slice_ir, shared_ir),
+        ):
+            with self.subTest(scan=info.scan_index):
+                np.testing.assert_array_equal(read_sdb_image(self.path, info), words)
+                view = read_sdb_view(self.path, info, single_scan=True)
+                self.assertEqual(view.oct_pixel_start % info.width, 0)
+                row = view.oct_pixel_start // info.width
+                np.testing.assert_array_equal(view.pixels[row:], words)
+                prefix = view.pixels[:row].tobytes()
+                self.assertIn(infrared, prefix)
+                self.assertNotIn(other_ir, prefix)
+                self.assertNotIn(other.tobytes(), prefix)
+
+        overview = read_sdb_view(self.path, second_info)
+        self.assertEqual(overview.pixels.shape[1], second_info.width)
+        left_row, selected_row = (start // second_info.width for start in overview.oct_pixel_starts)
+        self.assertEqual(overview.oct_pixel_start, overview.oct_pixel_starts[1])
+        np.testing.assert_array_equal(overview.pixels[left_row:left_row + 4, :6], first_words)
+        np.testing.assert_array_equal(overview.pixels[left_row:left_row + 4, 6], 0)
+        np.testing.assert_array_equal(overview.pixels[selected_row:selected_row + 5], second_words)
+
+    def test_out_of_range_scan_selection_does_not_open_another_frame(self):
+        self.write([oct_chunk(7, 3), oct_chunk(7, 3, slice_id=2)])
+        for index in (-1, 2):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "scan index"):
+                detect_sdb_image(self.path, scan_index=index)
 
     def test_follows_valid_linked_directory_pages(self):
         raw = bytearray(build_cmdb([oct_chunk(2, 4, slice_id=8)]))

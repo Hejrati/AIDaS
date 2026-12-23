@@ -433,8 +433,9 @@ class AppOptionMenu(ctk.CTkOptionMenu):
 
     CHEVRON_SIZE = 18
 
-    def __init__(self, master, **kwargs):
+    def __init__(self, master, *, keyboard_navigation=False, **kwargs):
         self._arrow_hovered = False
+        self._keyboard_focused = False
         self._arrow_signature = None
         self._arrow_photo = None
         options = {
@@ -449,6 +450,31 @@ class AppOptionMenu(ctk.CTkOptionMenu):
         }
         options.update(kwargs)
         super().__init__(master, **options)
+        if keyboard_navigation:
+            self._text_label.configure(takefocus=True)
+            self.bind("<FocusIn>", lambda _event: self._set_keyboard_focus(True))
+            self.bind("<FocusOut>", lambda _event: self._set_keyboard_focus(False))
+            self.bind("<KeyPress>", self._on_navigation_key)
+
+    def _set_keyboard_focus(self, focused):
+        self._keyboard_focused = focused
+        self._sync_arrow()
+
+    def _on_navigation_key(self, event):
+        if self._state == tk.DISABLED or not self._values:
+            return
+        key = event.keysym
+        if key in ("space", "Return", "F4"):
+            self._clicked()
+        elif key in ("Up", "Down", "Home", "End"):
+            current = self._values.index(self.get()) if self.get() in self._values else 0
+            index = {"Up": max(0, current - 1), "Down": min(len(self._values) - 1, current + 1),
+                     "Home": 0, "End": len(self._values) - 1}[key]
+            if self._values[index] != self.get():
+                self._dropdown_callback(self._values[index])
+        else:
+            return
+        return "break"
 
     @staticmethod
     def _chevron_image(size: int, color: str) -> Image.Image:
@@ -471,7 +497,7 @@ class AppOptionMenu(ctk.CTkOptionMenu):
 
     def _sync_arrow(self):
         disabled = self._state == tk.DISABLED
-        hovering = self._arrow_hovered and self._hover and not disabled and bool(self._values)
+        hovering = (self._arrow_hovered or self._keyboard_focused) and self._hover and not disabled and bool(self._values)
         if disabled:
             background = COLOR_PAIRS["surface_subtle"]
             foreground = self._text_color_disabled
@@ -841,6 +867,7 @@ class WorkflowHeader(ctk.CTkFrame):
     """Brand bar, workflow navigation, and appearance control for the app."""
 
     DEFAULT_STEPS = (
+        "Pre Analysis",
         "1  Load & Crop",
         "2  Segment",
         "3  Flatten",
@@ -1229,13 +1256,8 @@ class WorkflowProgressStrip(ctk.CTkFrame):
 
     COMPLETION_PULSE_DURATION_MS = 240
 
-    DEFAULT_STEPS = (
-        "1  Load & Crop",
-        "2  Segment",
-        "3  Flatten",
-        "4  rrMCP/AR",
-        "5  Create Excel File",
-    )
+    # Pre Analysis is optional. Only the five numbered steps earn badges.
+    DEFAULT_STEPS = WorkflowHeader.DEFAULT_STEPS[1:]
 
     def __init__(
         self,
@@ -1300,7 +1322,7 @@ class WorkflowProgressStrip(ctk.CTkFrame):
         """Render independent step completion, the active page and cancellation."""
         total = max(1, len(self._step_labels))
         completed = {index for index in completed_steps if 0 <= index < total}
-        active_index = min(total - 1, max(0, int(active_index)))
+        active_index = min(total - 1, max(-1, int(active_index)))
         state = (frozenset(completed), active_index, cancelled_step)
         if state == self._workflow_state:
             return
@@ -1319,7 +1341,9 @@ class WorkflowProgressStrip(ctk.CTkFrame):
             else:
                 circle.update_state(fill_color=COLOR_PAIRS["surface_subtle"],
                                     text_color=COLOR_PAIRS["muted_text"], text=str(index + 1))
-        if len(completed) == total:
+        if active_index == -1:
+            label = "Pre Analysis  ·  E2E to SDB"
+        elif len(completed) == total:
             label = f"Workflow complete: {total} of {total} steps"
         else:
             name = self._step_labels[active_index].split("  ", 1)[-1]

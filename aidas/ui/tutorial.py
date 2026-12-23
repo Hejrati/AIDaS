@@ -58,7 +58,8 @@ TUTORIAL_PAGES: tuple[TutorialPage, ...] = (
         navigation_label="Workflow overview",
         title="From raw OCT scans to ISez measurements",
         purpose=(
-            "AIDaS keeps selected subject folder(s) moving through five connected stages. "
+            "Use Pre Analysis to preview a Heidelberg E2E and convert one OCT scan to SDB. "
+            "If you already have SDB files, start at Step 1. "
             "Each handoff opens the exact folders completed by the previous step, "
             "while every stage can also scan a parent folder when work is resumed later."
         ),
@@ -70,6 +71,7 @@ TUTORIAL_PAGES: tuple[TutorialPage, ...] = (
             "and Step 4 measurements into rrMCPAR_ELMRPE_ONL.xlsx."
         ),
         tips=(
+            "In Pre Analysis, select a scan and choose Convert to SDB. Go to Step 1 turns green when the saved file is verified.",
             "Use the green progress rows, completed lists, tab counters, and status bars to see what is ready at each stage.",
             "The navigation on the left opens any tutorial page; the button below can take you directly to that app step.",
         ),

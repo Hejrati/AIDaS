@@ -534,7 +534,8 @@ class AIDaSApp(ctk.CTk):
         """Build the main UI while the splash remains visible."""
         # Keep scientific and imaging imports behind the splash and expose each
         # expensive stage instead of leaving the startup window motionless.
-        self._set_splash_progress(8, "Loading Step 1 image tools...")
+        self._set_splash_progress(8, "Loading E2E and SDB image tools...")
+        from aidas.steps.pre_analysis import PreAnalysisFrame
         from aidas.steps.step1_resize_raw import Step1Frame
 
         self._set_splash_progress(18, "Loading Step 2 canvas and AI tools...")
@@ -606,7 +607,7 @@ class AIDaSApp(ctk.CTk):
         self.progress_strip = None
         self._progress_strip_cache = None
         self._workflow_completed_steps = set()
-        self._workflow_active_step = 0
+        self._workflow_active_step = -1
         self._workflow_cancelled_step = None
         self._last_workflow_tab_index = None
         self._step_transition = None
@@ -619,6 +620,13 @@ class AIDaSApp(ctk.CTk):
         self._aidas_render_visible_surfaces_only = True
         self.notebook.pack(fill="both", expand=True)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_workflow_tab_changed, add="+")
+
+        self.pre_analysis = PreAnalysisFrame(
+            self.notebook,
+            preferences=self.preferences,
+            on_open_sdb=self._open_converted_sdb,
+        )
+        self.notebook.add(self.pre_analysis, text="  Pre Analysis  ")
 
         self._set_splash_progress(66, "Preparing Step 1 - Load, Resize & Crop...")
         self.step1 = Step1Frame(
@@ -936,7 +944,7 @@ class AIDaSApp(ctk.CTk):
         return WorkflowHeader(
             self,
             version=__version__,
-            on_step_selected=self._select_workflow_step,
+            on_step_selected=lambda tab: self._select_workflow_step(tab - 1),
             on_settings_selected=self._show_settings,
             on_help_selected=self._show_tutorial,
             on_feedback_selected=self._show_feedback,
@@ -1157,11 +1165,12 @@ class AIDaSApp(ctk.CTk):
         self.menubar = None
 
     def _selected_workflow_index(self) -> int:
+        """Return the zero-based analysis step, or -1 for the optional first tab."""
         notebook = self.__dict__.get("notebook")
         try:
-            return int(notebook.index(notebook.select()))
+            return int(notebook.index(notebook.select())) - 1
         except (AttributeError, tk.TclError, TypeError, ValueError):
-            return 0
+            return -1
 
     def _sync_settings_interface_controls(self) -> None:
         dialog = self.__dict__.get("_settings_dialog")
@@ -1196,6 +1205,7 @@ class AIDaSApp(ctk.CTk):
             interface_modes=INTERFACE_MODES,
             current_interface=self.interface_mode,
             set_interface_command=self._set_interface,
+            browse_e2e_command=self._menu_browse_e2e,
             browse_sdb_command=self._menu_browse_sdb,
             check_updates_command=self.update_controller.check_now,
             about_command=self._show_about,
@@ -1253,6 +1263,7 @@ class AIDaSApp(ctk.CTk):
                     appearance_modes=APPEARANCE_MODES,
                     current_appearance=self.appearance_mode,
                     set_appearance_command=self._set_theme,
+                    browse_e2e_command=self._menu_browse_e2e,
                     browse_sdb_command=self._menu_browse_sdb,
                     settings_command=self._show_settings,
                     check_updates_command=self.update_controller.check_now,
@@ -1316,7 +1327,7 @@ class AIDaSApp(ctk.CTk):
             self._refresh_image_path_status()
 
     def _refresh_image_path_status(self, *_args) -> None:
-        """Show the active step's image path, elapsed duration, or Excel status."""
+        """Show the active step's image path, export status, or elapsed duration."""
         if self.__dict__.get("_aidas_destroying", False):
             return
         notebook = self.__dict__.get("notebook")
@@ -1325,13 +1336,17 @@ class AIDaSApp(ctk.CTk):
             return
         if not status.winfo_exists():
             return
-        try:
-            index = notebook.index(notebook.select())
-        except (tk.TclError, TypeError, ValueError):
-            return
+        index = self._selected_workflow_index()
         path = None
         text = ""
-        if index == 1:
+        if index == -1:
+            step = self.__dict__.get("pre_analysis")
+            output = getattr(step, "output", None)
+            if output is not None:
+                text = f"Saved and verified  ·  {os.path.basename(output)}"
+            else:
+                path = getattr(getattr(step, "archive", None), "path", None)
+        elif index == 1:
             step = self.__dict__.get("step2")
             if step is not None and not getattr(step, "batch_segmentation_panel", None):
                 state = getattr(step, "_batch_result_states", {}).get(
@@ -1367,8 +1382,9 @@ class AIDaSApp(ctk.CTk):
         if notebook is None:
             return
         try:
-            notebook.select(int(index))
-            record_event("workflow_step", f"Selected Step {int(index)+1}")
+            tab = int(index) + 1
+            notebook.select(tab)
+            record_event("workflow_step", f"Selected Step {tab}" if tab else "Selected Pre Analysis")
         except (tk.TclError, TypeError, ValueError):
             return
 
@@ -1391,7 +1407,7 @@ class AIDaSApp(ctk.CTk):
         if selected_index == self.__dict__.get("_last_workflow_tab_index"):
             return
         self._last_workflow_tab_index = selected_index
-        self._workflow_active_step = selected_index
+        self._workflow_active_step = selected_index - 1
         if header is not None:
             try:
                 header.select_step(selected_index)
@@ -1513,9 +1529,18 @@ class AIDaSApp(ctk.CTk):
         )
         self.geometry(f"{x:+d}{y:+d}")
 
+    def _menu_browse_e2e(self) -> None:
+        self.notebook.select(self.pre_analysis)
+        self.pre_analysis.browse_source()
+
     def _menu_browse_sdb(self) -> None:
-        self.notebook.select(0)
+        self.notebook.select(self.step1)
         self.step1._browse_sdb_dir()
+
+    def _open_converted_sdb(self, path: Path) -> None:
+        """Use Step 1's ordinary warnings and discard checks for the exact export."""
+        self.notebook.select(self.step1)
+        self.step1.open_converted_sdb(path)
 
     def _set_interface(self, mode_name: str) -> str:
         """Switch presentation shells immediately around retained workflows."""
@@ -1539,7 +1564,7 @@ class AIDaSApp(ctk.CTk):
             self._sync_settings_interface_controls()
             return previous
 
-        selected_index = self._selected_workflow_index()
+        selected_index = self._selected_workflow_index() + 1
         status_text = self._current_status_text()
         logical_client_size = None
         window_state = "normal"
