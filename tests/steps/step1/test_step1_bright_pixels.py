@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+from aidas.utils.crop_metadata import file_sha256, stage_crop_record
 
 from aidas.ai.inference import AIForAIDASPredictor
 from aidas.steps.step1_resize_raw import Step1Frame
@@ -86,6 +87,7 @@ class Step1BrightPixelTests(unittest.TestCase):
         raw = read_raw_oct(source, width=width, height=height, offset=0)
         frame = Step1Frame.__new__(Step1Frame)
         frame.current_file = str(source)
+        frame._source_digest = file_sha256(source)
         frame.raw_image = raw
         frame._source_raw_image = raw.copy()
         frame._source_roi = roi or (0, 0, width, height)
@@ -135,6 +137,8 @@ class Step1BrightPixelTests(unittest.TestCase):
         frame, incoming, source = self._open_frame(folder)
         saved = np.full((4, 4), -11000, dtype=np.int16)
         write_analyze(folder / "light", np.stack([saved] * 2))
+        stage_crop_record(folder, source, file_sha256(source))
+        frame._revalidate_saved_crop_directory(str(folder))
         frame.current_file = str(source)
         frame.processed_image = saved
         frame._processed_image_saved = True
@@ -443,6 +447,8 @@ class Step1BrightPixelTests(unittest.TestCase):
             saved_input = np.repeat(_signed_crop(), 3, axis=1)
             mask = np.repeat(_expected_mask(), 3, axis=1)
             write_analyze(folder / "light", np.stack([saved_input] * 2))
+            stage_crop_record(folder, frame.current_file, frame._source_digest)
+            frame._revalidate_saved_crop_directory(str(folder))
             original_bytes = (folder / "light.img").read_bytes()
             source_before = Path(frame.current_file).read_bytes()
             input_before = saved_input.tobytes()

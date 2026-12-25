@@ -113,9 +113,10 @@ class BatchSelectionMixin:
         for index, row in enumerate(self.rows):
             iid = str(index)
             self._row_by_iid[iid] = row
+            tags = ("locked",) if row.get("locked") else ()
             self.tree.insert(
                 "", "end", iid=iid, image=self._image_for_row(row),
-                values=self._values_for_row(row), tags=("locked",) if row.get("locked") else (),
+                values=self._values_for_row(row), tags=("unavailable",) if row.get("unavailable") else tags,
             )
 
     def _filter_processed_rows(self, placeholder_iid, empty_message):
@@ -123,7 +124,7 @@ class BatchSelectionMixin:
             self.tree.delete(placeholder_iid)
         visible = tuple(
             iid for iid, row in self._row_by_iid.items()
-            if not (self._hide_processed and row.get("locked"))
+            if row.get("unavailable") or not (self._hide_processed and row.get("locked"))
         )
         self.tree.set_children("", *visible)
         if not visible:
@@ -131,6 +132,8 @@ class BatchSelectionMixin:
             self.tree.insert("", "end", iid=placeholder_iid, values=(message, "", ""), tags=("locked",))
 
     def _image_for_row(self, row):
+        if row.get("unavailable"):
+            return ""
         if row.get("locked"):
             return self._checkbox_images["locked"]
         if row.get("include"):

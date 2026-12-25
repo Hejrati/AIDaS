@@ -48,7 +48,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
         for fresh_session in (False, False, True):
             with self.subTest(fresh_session=fresh_session):
                 self._delete_outputs()
-                self.assertEqual(list(self.folder.iterdir()), [source])
+                self.assertEqual(set(self.folder.iterdir()), {source, self.folder / ".aidas-crop.json"})
                 if fresh_session:
                     frame = self._frame()
                 with patch("aidas.steps.step1_resize_raw.messagebox.askyesno") as confirm:
@@ -123,7 +123,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
         self.assertEqual(frame._sdb_queue_progress(), (0, 1))
         self.assertIsNone(frame.processed_image)
         self.assertIsNotNone(frame.raw_image)
-        self.assertEqual(list(self.folder.iterdir()), [source])
+        self.assertEqual(set(self.folder.iterdir()), {source, self.folder / ".aidas-crop.json"})
 
     def test_handoff_rechecks_all_saved_folders_and_recovers_current_deleted_crop(self):
         frame, source, _original = self._saved_native()
@@ -199,7 +199,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
         self.assertIsNotNone(frame.raw_image)
         self.assertTrue(frame.image_canvas.roi_enabled)
         self.assertEqual(frame._sdb_queue_progress(), (0, 1))
-        self.assertEqual(list(self.folder.iterdir()), [source])
+        self.assertEqual(set(self.folder.iterdir()), {source, self.folder / ".aidas-crop.json"})
         self.assertEqual(source.read_bytes(), original)
 
     def test_returning_also_revalidates_direct_open_outside_folder_queue(self):
@@ -211,7 +211,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
         self.assertIsNone(frame.processed_image)
         self.assertIsNotNone(frame.raw_image)
         self.assertEqual(frame._saved_crop_previews, {})
-        self.assertEqual(list(self.folder.iterdir()), [source])
+        self.assertEqual(set(self.folder.iterdir()), {source, self.folder / ".aidas-crop.json"})
 
     def test_returning_preserves_unsaved_edits_and_pending_bright_pixel_notice(self):
         frame, source, _original = self._saved_native()
@@ -227,7 +227,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
             frame.on_show()
         reopen.assert_not_called()
         self.assertIs(frame.processed_image, unsaved)
-        self.assertEqual(list(self.folder.iterdir()), [source])
+        self.assertEqual(set(self.folder.iterdir()), {source, self.folder / ".aidas-crop.json"})
 
     def test_previous_navigation_rechecks_deleted_outputs_in_other_folder(self):
         frame, source, _original = self._saved_native()
@@ -303,7 +303,7 @@ class Step1DeletedOutputsTests(unittest.TestCase):
                     assert frame.crop_btn.cget('state') == 'normal'
                     assert frame.undo_crop_btn.cget('state') == 'disabled'
                     assert frame.queue_progress_var.get() == '(0/1)'
-                    assert list(folder.iterdir()) == [source]
+                    assert set(folder.iterdir()) == {source, folder / '.aidas-crop.json'}
                     frame.crop_btn.invoke()
                     root.update()
                     assert frame.queue_progress_var.get() == '(1/1)'

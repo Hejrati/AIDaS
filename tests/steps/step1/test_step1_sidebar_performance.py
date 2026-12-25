@@ -11,6 +11,7 @@ import numpy as np
 from scipy.signal import find_peaks
 
 from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
+from aidas.utils.crop_metadata import CropRecord
 from aidas.utils.bright_pixels import _occupied_intensities, detect_bright_pixels_in_bands
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, find_sdb_directories
 from aidas.utils.worker_polling import WorkerCompletionGuard
@@ -204,7 +205,7 @@ class SidebarScanTests(unittest.TestCase):
         self.assertIn("No thread resources", str(frame._sdb_scan_error))
         frame.after.assert_not_called()
 
-    def test_scan_keeps_order_saved_pairs_and_access_errors(self):
+    def test_scan_keeps_order_and_ignores_unverified_pairs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "b.sdb").touch()
@@ -213,7 +214,7 @@ class SidebarScanTests(unittest.TestCase):
             (root / "light.img").touch()
             files, saved, errors, flagged = Step1Frame._scan_sdb_directory(root, threading.Event())
             self.assertEqual(files[str(root)], [str(root / "A.SDB"), str(root / "b.sdb")])
-            self.assertEqual(saved, {Step1Frame._path_key(root)})
+            self.assertEqual(saved, {})
             self.assertEqual(errors, [])
             self.assertEqual(flagged, {})
             cancelled = threading.Event()
@@ -260,7 +261,7 @@ class SidebarScanTests(unittest.TestCase):
         frame._poll_sdb_scan(events, threading.Event(), "root", None, True)
 
         self.assertEqual(frame._rejected_sdbs, {multiple: _SdbProblem.MULTIPLE})
-        self.assertEqual(frame._individual_crop_directories, {Step1Frame._path_key("root")})
+        self.assertFalse(frame._sdb_image_is_saved("root", paths[1]))
         frame.sdb_listbox.selection_set.assert_called_once_with(1)
         frame._preview_selected_sdb.assert_called_once()
 
@@ -282,6 +283,7 @@ class SidebarScanTests(unittest.TestCase):
             frame._sdb_directory_files = {folder: [folder + "/image.sdb"] for folder in frame._sdb_directories}
             frame._active_sdb_directory = "folder-0"
             frame._saved_output_directories = {frame._path_key("folder-0")}
+            frame._light_output_sources = {frame._path_key("folder-0"): CropRecord("image.sdb", "s", "i", "h")}
             frame._refresh_sdb_directory_rows()
             completed_color = frame.sdb_directory_listbox.itemcget(0, "background")
             frame._active_sdb_directory = "folder-999"

@@ -55,6 +55,7 @@ from aidas.ui.theme import COLOR_PAIRS, COLORS, SHAPES, TYPOGRAPHY
 from aidas.utils.batch_summary import format_batch_summary
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, find_candidate_directories, skipped_directories_warning
 from aidas.utils.worker_polling import WorkerCompletionGuard
+from aidas.utils.crop_metadata import require_current_light
 from aidas.utils.io_utils import read_analyze, read_tiff, write_analyze, scale_image
 from aidas.utils.log_paths import app_log_dir
 from aidas.utils.ui_layout import LAYOUT
@@ -322,6 +323,7 @@ class Step2BatchSegmentationTable(BatchSelectionMixin, ttk.Frame):
         self.tree.column("images", width=72, minwidth=60, stretch=False, anchor="center")
 
         self.tree.tag_configure("locked", foreground="#6b7280")
+        self.tree.tag_configure("unavailable", foreground=COLORS.danger)
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.yscroll.grid(row=0, column=1, sticky="ns")
         self.xscroll.grid(row=1, column=0, sticky="ew")
@@ -737,20 +739,25 @@ class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
                 "images": str(len(row.get("image_paths") or [])),
             }
         ready = sum(1 for row in rows if not row["locked"])
-        already_segmented = sum(1 for row in rows if row["locked"])
+        invalid = sum(1 for row in rows if row.get("unavailable"))
+        already_segmented = len(rows) - ready - invalid
         self._scan_summary_counts = {
             "scanned": scanned,
             "ready": ready,
             "processed": already_segmented,
             "skipped": skipped,
-            "unavailable": len(access_errors),
+            "unavailable": len(access_errors) + invalid,
         }
         self._show_results_table(rows)
         self._on_selection_changed(len(self.table.selected_rows()))
         self.more_label.configure(text="More" if access_errors else "")
         self.more_tooltip.text = skipped_directories_warning(access_errors) if access_errors else ""
         self.step_frame.status_var.set("Batch segmentation scan complete. Confirm folders to process.")
-        if (rows and ready == 0 and already_segmented
+        if invalid:
+            self.step_frame.status_var.set(
+                f"Saved crop mismatch in {invalid} folder(s). Use Crop & Scale in Step 1 to replace the crop."
+            )
+        elif (rows and ready == 0 and already_segmented
                 and all(row.get("step3_folders") for row in rows)):
             self._show_processed_notice()
             self.step_frame.status_var.set("All images are already segmented. Continue to Step 3 or choose Override.")
@@ -1499,6 +1506,7 @@ class Step2Frame(SidebarStepFrame):
                 "Reopen the current image in Step 2, or crop the .sdb again in Step 1, "
                 "before saving annotations.\n" + str(path)
             )
+        require_current_light(path)
 
     def _refresh_saved_source_snapshot(self):
         """Accept our own successful source rewrite in matching retained editors."""
@@ -1659,6 +1667,15 @@ class Step2Frame(SidebarStepFrame):
         source_name = lower_files.get("light.img")
         if source_name is None or "light.hdr" not in lower_files:
             return None
+        try:
+            require_current_light(os.path.join(folder, source_name))
+        except ValueError:
+            # Never make a stale row selectable through Override or Step 3.
+            return {
+                "folder": folder, "unavailable": True, "source_image_path": None,
+                "include": False, "locked": True, "status": "Saved crop mismatch · Crop again in Step 1",
+                "image_paths": [], "step3_folders": [], "pending": [], "completed": [], "segmented_sides": [],
+            }
 
         segmented_sides = []
         for side in ("nasal", "temporal"):
@@ -2432,6 +2449,9 @@ class Step2Frame(SidebarStepFrame):
         ext = os.path.splitext(path)[1].lower()
         template = None
         if ext in {".hdr", ".img"}:
+            # Recheck when opening the fovea picker and again when the worker
+            # reads the image. The files may have changed since folder discovery.
+            require_current_light(path)
             data = read_analyze(path)
             template = cls._analyze_template_from_data(data)
         elif ext in {".tif", ".tiff"}:
@@ -5542,6 +5562,7 @@ class Step2Frame(SidebarStepFrame):
                         if current_image_state is None:
                             image, template, _source_was_8bit = self._read_image_for_annotation(path)
                         else:
+                            require_current_light(path)
                             image = current_image_state["image"]
                             template = current_image_state.get("template")
                         model_input_uses_stored_y = template is not None

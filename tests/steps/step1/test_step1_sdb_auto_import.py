@@ -15,7 +15,7 @@ from aidas.utils.io_utils import read_analyze, read_raw_oct, write_analyze
 from aidas.utils.sdb_reader import detect_sdb_image, read_sdb_view
 
 from tests.support.retina import curved_retina
-from tests.support.sdb_fixture import build_cmdb, ir_chunk, metadata_chunk, oct_chunk
+from tests.support.sdb_fixture import build_cmdb, ir_chunk, metadata_chunk, oct_chunk, write_tracked_crop
 
 
 STEP1 = "aidas.steps.step1_resize_raw"
@@ -738,10 +738,10 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         good = good.rename(good_dir / good.name)
         saved = np.ones((2, 3, 4), dtype=np.int16)
         write_analyze(self.folder / "light", saved)
-        write_analyze(good_dir / "light", saved)
+        write_tracked_crop(good, saved[0])
         frame = self._frame()
         frame._sdb_directory_files = {str(self.folder): [str(problem)], str(good_dir): [str(good)]}
-        frame._saved_output_directories.update(frame._path_key(d) for d in frame._sdb_directory_files)
+        frame._revalidate_saved_crop_directories()
         frame._on_batch_segment_folders = Mock()
         self.assertFalse(frame._open_raw(str(problem)))
         self.assertTrue(frame._resolve_sdb_preview(True))
@@ -897,7 +897,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         source, _words = self._positioned_retina("bottom")
         frame = self._frame()
         saved = np.arange(12, dtype=np.int16).reshape(3, 4)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(source, saved)
 
         self.assertTrue(frame._open_raw(str(source)))
 
@@ -910,7 +910,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         source, _words = self._wrap_retina(0)
         replacement, _words = self._wrap_retina(61)
         saved = np.arange(12, dtype=np.int16).reshape(3, 4)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(source, saved)
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(source)))
         source.write_bytes(replacement.read_bytes())
@@ -929,10 +929,10 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         padded, _words = self._positioned_retina("right")
         wrapped, _words = self._wrap_retina(61)
         saved = np.arange(12, dtype=np.int16).reshape(3, 4)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
         directory = str(self.folder)
         for source in (multiple, padded, wrapped):
             with self.subTest(source=source.name):
+                write_tracked_crop(source, saved)
                 frame = self._frame()
                 frame._sdb_directory_files[directory] = [str(source)]
                 frame._saved_output_directories.add(frame._path_key(directory))
@@ -1222,7 +1222,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
     def test_saved_crop_preview_is_preserved_then_undo_detects_original_before_deletion(self):
         source, words = self._native_source()
         saved = np.full((3, 7), 11135, dtype=np.int16)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(source, saved)
         old_image_bytes = (self.folder / "light.img").read_bytes()
         frame = self._frame()
 
@@ -1257,7 +1257,8 @@ class Step1SdbAutoImportTests(unittest.TestCase):
             self.assertTrue(frame._reset())
 
         self.errors.assert_not_called()
-        self.assertEqual(read_before_delete, [True, True])
+        self.assertEqual(read_before_delete, [True, True, True])
+        self.assertFalse((self.folder / ".aidas-crop.json").exists())
         self.assertFalse((self.folder / "light.img").exists())
         self.assertFalse((self.folder / "light.hdr").exists())
         np.testing.assert_array_equal(frame.raw_image, self._full_pixels(frame, source))
@@ -1269,7 +1270,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
     def test_undo_cancellation_preserves_saved_crop_and_parameters(self):
         source, _expected = self._native_source()
         saved = np.full((3, 7), 11135, dtype=np.int16)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(source, saved)
         old_image_bytes = (self.folder / "light.img").read_bytes()
         old_header_bytes = (self.folder / "light.hdr").read_bytes()
         frame = self._frame()
@@ -1301,7 +1302,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         expected = np.arange(48, dtype=np.uint16).reshape(6, 8)
         legacy.write_bytes(expected.astype("<u2").tobytes())
         saved = np.full((3, 7), 11135, dtype=np.int16)
-        write_analyze(legacy_folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(legacy, saved)
         frame = self._frame()
         self.assertTrue(frame._open_raw(str(native)))
         self.assertTrue(frame._open_raw(str(legacy)))
@@ -1320,7 +1321,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         raw = np.arange(48, dtype=np.uint16).reshape(6, 8)
         source.write_bytes(raw.astype("<u2").tobytes())
         saved = np.full((3, 7), 11135, dtype=np.int16)
-        write_analyze(self.folder / "light", np.stack([saved, saved]))
+        write_tracked_crop(source, saved)
         incoming_folder = self.folder / "incoming"
         incoming_folder.mkdir()
         incoming = incoming_folder / "next.sdb"

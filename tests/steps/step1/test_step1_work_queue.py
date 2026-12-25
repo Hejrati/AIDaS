@@ -10,8 +10,10 @@ import numpy as np
 
 from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
 from aidas.steps.step2_annotate import Step2Frame
+from aidas.utils.crop_metadata import CropRecord, METADATA_NAME, file_sha256
 from aidas.utils.io_utils import read_analyze, write_analyze
 from aidas.utils.ui_layout import COLORS
+from tests.support.sdb_fixture import write_tracked_crop
 
 
 class _ListboxStub:
@@ -88,6 +90,9 @@ class Step1WorkQueueTests(unittest.TestCase):
         frame._cropped_sdb_files = set()
         frame._saved_crop_previews = {}
         frame._saved_output_directories = set()
+        frame._light_output_sources = {
+            frame._path_key("folder-b"): CropRecord("third.sdb", "s", "i", "h"),
+        }
         frame.current_file = "folder-a/first.sdb"
         frame.processed_image = None
         frame._processed_image_saved = False
@@ -99,6 +104,7 @@ class Step1WorkQueueTests(unittest.TestCase):
         raw = np.arange(48, dtype=np.uint16).reshape(6, 8)
         source.write_bytes(raw.tobytes())
         frame.current_file = str(source)
+        frame._source_digest = file_sha256(source)
         frame.raw_image = raw
         frame._source_raw_image = raw.copy()
         frame._source_roi = (1, 2, 3, 2)
@@ -208,6 +214,7 @@ class Step1WorkQueueTests(unittest.TestCase):
 
             self.assertFalse((folder / "light.hdr").exists())
             self.assertFalse((folder / "light.img").exists())
+            self.assertFalse((folder / METADATA_NAME).exists())
             self.assertTrue((folder / "source.sdb").exists())
             self.assertEqual((folder / "Light_MARKED.img").read_bytes(), b"keep marked output")
             self.assertEqual((folder / "notes.txt").read_text(), "keep notes")
@@ -488,7 +495,8 @@ class Step1WorkQueueTests(unittest.TestCase):
 
                 frame._confirm_discard_processed_image = decline_discard
 
-                with patch("aidas.steps.step1_resize_raw.read_raw_oct") as read:
+                with patch("aidas.steps.step1_resize_raw.detect_sdb_image", return_value=None), \
+                        patch("aidas.steps.step1_resize_raw.read_raw_oct") as read:
                     getattr(frame, command)()
 
                 read.assert_not_called()
@@ -531,6 +539,8 @@ class Step1WorkQueueTests(unittest.TestCase):
             frame = Step1Frame.__new__(Step1Frame)
             frame.processed_image = np.zeros((4, 5), dtype=np.int16)
             frame.current_file = first
+            Path(first).write_bytes(b"first")
+            frame._source_digest = file_sha256(first)
             frame._sdb_directories = [str(folder)]
             frame._sdb_directory_files = {str(folder): [first, second]}
             frame._cropped_sdb_files = set()
@@ -546,7 +556,7 @@ class Step1WorkQueueTests(unittest.TestCase):
 
             with patch(
                 "aidas.steps.step1_resize_raw.write_analyze",
-                return_value=(str(folder / "light.hdr"), str(folder / "light.img")),
+                wraps=write_analyze,
             ) as write:
                 self.assertTrue(frame._save_processed_image())
 
@@ -579,17 +589,20 @@ class Step1WorkQueueTests(unittest.TestCase):
         self.assertEqual(frame.current_file, "folder-a/first.sdb")
 
     def test_automatic_save_does_not_attempt_to_open_the_next_image(self):
-        frame = self._queue_frame()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frame = self._crop_frame(folder)
+        second = folder / "second.sdb"
+        second.touch()
+        frame._sdb_directory_files[str(folder)].append(str(second))
         crop = np.zeros((4, 5), dtype=np.int16)
         frame.processed_image = crop
         frame.raw_import_params = {}
         frame.sdb_listbox = _ListboxStub()
-        frame._source_output_directory = lambda: "folder-a"
         frame._apply_import_params = lambda **_kwargs: True
         frame._refresh_sdb_progress_colors = lambda: None
         frame._render_sdb_directories = lambda: None
 
-        with patch("aidas.steps.step1_resize_raw.write_analyze") as write, patch(
+        with patch("aidas.steps.step1_resize_raw.write_analyze", wraps=write_analyze) as write, patch(
             "aidas.steps.step1_resize_raw.read_raw_oct",
             side_effect=OSError("next source is unavailable"),
         ) as read, patch("aidas.steps.step1_resize_raw.messagebox.showerror") as error:
@@ -598,16 +611,17 @@ class Step1WorkQueueTests(unittest.TestCase):
         write.assert_called_once()
         read.assert_not_called()
         error.assert_not_called()
-        self.assertEqual(frame._sdb_queue_progress(), (1, 4))
+        self.assertEqual(frame._sdb_queue_progress(), (1, 2))
         self.assertIs(frame.processed_image, crop)
         self.assertTrue(frame._processed_image_saved)
-        self.assertEqual(frame.current_file, "folder-a/first.sdb")
+        self.assertEqual(frame.current_file, str(folder / "source.sdb"))
 
     def test_step2_requires_every_image_and_its_saved_output_folder(self):
         frame = self._queue_frame()
         frame.batch_segment_cropped_btn = _ButtonStub()
         frame._on_batch_segment_folders = lambda _folders: None
         frame._saved_output_directories.add(frame._path_key("folder-a"))
+        frame._cropped_sdb_files.update(map(frame._path_key, frame._sdb_directory_files["folder-a"]))
 
         frame._update_batch_handoff_button_state()
         self.assertEqual(frame.batch_segment_cropped_btn.state, "disabled")
@@ -649,24 +663,31 @@ class Step1WorkQueueTests(unittest.TestCase):
 
     def test_step2_handoff_includes_all_folders_when_every_image_is_saved(self):
         frame = self._queue_frame()
-        frame._folder_has_all_saved_outputs = lambda _folder: True
-        frame._sdb_directories = ["folder-a"]
-        frame._saved_output_directories = {
-            frame._path_key(folder) for folder in frame._sdb_directory_files
-        }
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folders = [root / name for name in ("folder-a", "folder-b", "folder-c")]
+        frame._sdb_directory_files = {}
+        for folder in folders:
+            folder.mkdir()
+            source = folder / "source.sdb"
+            source.write_bytes(b"legacy")
+            write_tracked_crop(source, np.ones((3, 4), dtype=np.int16))
+            frame._sdb_directory_files[str(folder)] = [str(source)]
+        frame.current_file = None
+        frame._sdb_directories = [str(folders[0])]
         handed_off = []
         frame._on_batch_segment_folders = lambda folders: handed_off.append(folders)
 
         frame._send_cropped_folders_to_step2()
 
-        self.assertEqual(handed_off, [["folder-a", "folder-b", "folder-c"]])
+        self.assertEqual(handed_off, [list(map(str, folders))])
 
     def test_completed_image_opens_its_saved_crop_without_reading_the_sdb(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             folder = Path(temporary_directory)
             crop = np.arange(20, dtype=np.int16).reshape(4, 5)
-            write_analyze(folder / "light", np.stack([crop, crop]))
             path = str(folder / "source.sdb")
+            Path(path).write_bytes(b"legacy")
+            write_tracked_crop(Path(path), crop)
             frame = self._queue_frame()
             opened = []
             frame._load_saved_crop = lambda image, source: opened.append((image, source))
@@ -683,37 +704,43 @@ class Step1WorkQueueTests(unittest.TestCase):
             self.assertEqual(opened[0][1], path)
 
     def test_each_saved_sdb_retains_its_own_crop_preview_in_the_same_folder(self):
-        frame = self._queue_frame()
-        frame._folder_has_all_saved_outputs = lambda _folder: True
-        frame._source_output_directory = lambda: "folder-a"
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frame = self._crop_frame(folder)
+        first = frame.current_file
+        second = str(folder / "second.sdb")
+        Path(second).write_bytes(b"second")
+        frame._sdb_directory_files[str(folder)].append(second)
         frame._refresh_sdb_progress_colors = lambda: None
         frame._update_batch_handoff_button_state = lambda: None
         frame._open_queued_sdb = lambda *_args: None
         first_crop = np.full((3, 4), 100, dtype=np.int16)
         second_crop = np.full((2, 6), 200, dtype=np.int16)
 
-        with patch("aidas.steps.step1_resize_raw.write_analyze"):
-            frame.processed_image = first_crop
-            self.assertTrue(frame._save_processed_image())
-            frame.current_file = "folder-a/second.sdb"
-            frame.processed_image = second_crop
-            self.assertTrue(frame._save_processed_image())
+        frame.processed_image = first_crop
+        self.assertTrue(frame._save_processed_image())
+        frame.current_file = second
+        frame._source_digest = file_sha256(second)
+        frame.processed_image = second_crop
+        self.assertTrue(frame._save_processed_image())
 
         with patch("aidas.steps.step1_resize_raw.read_analyze") as read_saved:
-            first_preview = frame._saved_crop_for_path("folder-a/first.sdb")
-            second_preview = frame._saved_crop_for_path("folder-a/second.sdb")
+            first_preview = frame._saved_crop_for_path(first)
+            second_preview = frame._saved_crop_for_path(second)
 
         read_saved.assert_not_called()
         np.testing.assert_array_equal(first_preview, first_crop)
         np.testing.assert_array_equal(second_preview, second_crop)
         first_preview[:] = 0
         np.testing.assert_array_equal(
-            frame._saved_crop_for_path("folder-a/first.sdb"), first_crop
+            frame._saved_crop_for_path(first), first_crop
         )
 
     def test_unreadable_saved_crop_preserves_the_current_preview(self):
         frame = self._queue_frame()
-        frame._folder_has_all_saved_outputs = lambda _folder: True
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = folder / "third.sdb"
+        source.write_bytes(b"legacy")
+        write_tracked_crop(source, np.ones((3, 4), dtype=np.int16))
         crop = np.ones((2, 3), dtype=np.int16)
         frame.processed_image = crop
         frame._processed_image_saved = True
@@ -725,7 +752,7 @@ class Step1WorkQueueTests(unittest.TestCase):
         ), patch("aidas.steps.step1_resize_raw.read_raw_oct") as read_raw, patch(
             "aidas.steps.step1_resize_raw.messagebox.showerror"
         ) as error:
-            frame._open_raw(path="folder-b/third.sdb")
+            frame._open_raw(path=str(source))
 
         read_raw.assert_not_called()
         error.assert_called_once()
@@ -794,6 +821,7 @@ class Step1WorkQueueTests(unittest.TestCase):
             "pending": ["pending/first.sdb"],
         }
         frame._saved_output_directories = {frame._path_key("complete")}
+        frame._light_output_sources = {frame._path_key("complete"): CropRecord("first.sdb", "s", "i", "h")}
         frame._cropped_sdb_files = set()
         frame.cropped_folder_count_var = _StringVarStub()
         frame.uncropped_folder_count_var = _StringVarStub()

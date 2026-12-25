@@ -6,6 +6,16 @@ import struct
 
 import numpy as np
 
+from aidas.utils.crop_metadata import METADATA_NAME, file_sha256, stage_crop_record
+from aidas.utils.io_utils import write_analyze
+
+
+def write_tracked_crop(source, crop):
+    """Create a saved Step 1 pair with its source and output fingerprints."""
+    write_analyze(source.parent / "light", np.stack([crop, crop]))
+    (source.parent / METADATA_NAME).unlink(missing_ok=True)
+    return stage_crop_record(source.parent, source, file_sha256(source))
+
 
 def build_cmdb(chunks, *, directory_capacity=None):
     """Build one active directory, optionally followed by reserved blank slots."""

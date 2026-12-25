@@ -1,5 +1,6 @@
 selected_images/
 cropped_selected_images/
+.aidas-crop.json
 build/
 aidas.spec
 dist/

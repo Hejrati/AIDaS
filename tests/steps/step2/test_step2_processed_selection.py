@@ -51,6 +51,20 @@ class Step2ProcessedSelectionTests(unittest.TestCase):
         self.root.tk.call(self.table.tree.heading("#0", "command"))
         self.root.update()
 
+    def test_unverified_crop_stays_visible_and_cannot_be_selected(self):
+        row = dict(self._row("old", locked=True, status="Saved crop mismatch"), unavailable=True)
+        ready = self._row("ready")
+        self.table.set_rows([row, ready])
+        self.table.set_hide_processed(True)
+        self.root.update()
+        self.assertIn("0", self.table.tree.get_children(""))
+        self.assertIn("unavailable", self.table.tree.item("0", "tags"))
+        self.assertFalse(self.table.tree.item("0", "image"))
+        self._click_checkbox("0")
+        self.assertFalse(row["include"])
+        self._invoke_select_all()
+        self.assertEqual(self.table.selected_rows(), [ready])
+
     def test_completed_source_and_direct_side_outputs_show_disabled_checks(self):
         rows = [
             self._row(name, locked=True, status=status)

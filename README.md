@@ -100,14 +100,27 @@ to check the local pairs when available and the synthetic fixtures.
 
 Choose a folder containing `.sdb` files directly or in nested folders.
 
-Step 1 lists those folders as a work queue. Select a folder, then select and
-crop each SDB image inside it; the first image is selected and previewed when a
-folder opens. **Save** writes `light.hdr` and `light.img` beside the source SDB,
-marks that image green, and automatically opens the next SDB in the queue.
-Folders with the complete Analyze output pair can be hidden with the **Exclude
-saved outputs** filter. **Save** and **Go to Step 2** are grouped at the bottom
-of the sidebar; the latter sends every completed folder to Step 2 batch
-segmentation, where results open in tabs named for their source folders.
+Step 1 lists the folders as a work queue. Select an SDB, adjust the crop box
+and click **Crop & Scale**. This saves `light.hdr` and `light.img` beside the
+source SDB. **Exclude saved outputs** hides completed folders. **Go to Step 2**
+sends the verified crops to batch segmentation.
+
+#### How AIDaS checks saved crops
+
+Starting with v3.5.1a2, Step 1 saves a separate `.aidas-crop.json` file, hidden
+in Windows Explorer. It records the SDB filename, app version and SHA-256
+fingerprints of the SDB and both Light files. The image filenames and formats
+stay the same. Keep the record with the images when moving a folder.
+
+If **Saved Crop Mismatch** appears, check the original SDB on the canvas.
+An earlier crop may belong to a different SDB, a file may have changed, or
+the crop may predate these checks. Step 1 leaves the files in place until
+you click **Crop & Scale** to replace them. To preserve previous work, copy
+the new SDB into a separate empty folder and crop it there.
+
+Step 2 checks the files again before loading a crop. Its folder picker marks
+unverified crops in red and disables selection. Standalone Analyze pairs in
+folders without an SDB or a crop record remain supported.
 
 For supported Heidelberg CMDb files, Step 1 reads the native width, height,
 16-bit encoding, and pixel offset. It places the infrared image and auxiliary
@@ -131,9 +144,10 @@ both problems in red. Step 1 skips flagged files automatically. If you use
 **Continue** on a multi-scan file and save a crop from the selected scan, that
 crop goes to Step 2 with the healthy images. **Go to Step 2** is available once
 every healthy image has a saved crop and there is at least one crop to analyze.
-If a folder contains several SDBs and one is flagged, save each included crop in
-the current session so Step 1 can match it to its source. When multiple crops
-from that folder go to Step 2, each gets its own `<filename>.crop` output folder.
+If several SDBs share a folder, the top-level Light files belong only to the
+last image cropped. Finish the batch in the same session to retain all other
+crop previews. When multiple crops go to Step 2, each gets its own
+`<filename>.crop` output folder with a record referencing its parent SDB.
 
 Opening an image proposes an editable **Auto OCT Region**. Matching EDB ILM/BM
 boundaries define a padded retinal envelope. Without usable contours, intensity
