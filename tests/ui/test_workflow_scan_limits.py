@@ -10,11 +10,13 @@ import unittest
 from unittest import mock
 
 import customtkinter as ctk
+import numpy as np
 
 from aidas.steps import step1_resize_raw as step1
 from aidas.steps import step2_annotate as step2
 from aidas.steps import step3_flatten as step3
 from aidas.steps import step4_analyze_isez as step4
+from tests.support.sdb_fixture import write_tracked_crop
 
 
 class WorkflowScanLimitUITests(unittest.TestCase):
@@ -161,6 +163,17 @@ class WorkflowScanLimitUITests(unittest.TestCase):
         panel.pack(fill="both", expand=True)
         self._assert_inline_limit(panel, panel.next_button, step.status_var)
         with mock.patch.object(step2.filedialog, "askdirectory", return_value=str(self.small)):
+            panel._select_another_folder()
+            self._wait(lambda: panel._scan_ready)
+            self.assertEqual(len(panel.rows), 1)
+            self.assertTrue(panel.rows[0]["unavailable"])
+            self.assertIn("disabled", panel.next_button.state())
+            self.assertIn("Saved crop mismatch", step.status_var.get())
+
+            source = self.study / "image.sdb"
+            pixels = np.arange(48, dtype=np.int16).reshape(6, 8)
+            source.write_bytes(pixels.tobytes())
+            write_tracked_crop(source, np.repeat(pixels, 3, axis=1))
             panel._select_another_folder()
         self._wait(lambda: panel._scan_ready)
         self.assertEqual(len(panel.rows), 1)
