@@ -871,43 +871,27 @@ class Step1WorkQueueTests(unittest.TestCase):
             already_marked = root / "done"
             ready.mkdir()
             already_marked.mkdir()
-            (ready / "Light.img").touch()
-            (ready / "Light.hdr").touch()
-            (already_marked / "Light.img").touch()
-            (already_marked / "Light.hdr").touch()
+            for folder in (ready, already_marked):
+                source = folder / "scan.sdb"
+                source.write_bytes(b"source")
+                write_tracked_crop(source, np.ones((3, 4), dtype=np.uint16))
             (already_marked / "Light_MARKED.img").touch()
             (already_marked / "Light_MARKED.hdr").touch()
 
-            class Step2Stub:
-                _segmenter_running = False
-                aidas_model_path = str(model)
-                status_var = _StringVarStub()
-                _step2_batch_segmentation_row = Step2Frame._step2_batch_segmentation_row
-                _preferred_analyze_pair_path = staticmethod(
-                    Step2Frame._preferred_analyze_pair_path
-                )
-
-                def _open_step2_batch_segmentation_panel(
-                    self,
-                    root_dir,
-                    *,
-                    initial_rows=None,
-                ):
-                    self.opened = (initial_rows, root_dir)
-
-            step2 = Step2Stub()
-            Step2Frame.start_batch_segmentation_for_folders(
-                step2,
-                [ready, already_marked],
-            )
-
-            rows, batch_root = step2.opened
+            step2 = Step2Frame.__new__(Step2Frame)
+            step2._segmenter_running = False
+            step2.aidas_model_path = str(model)
+            step2.status_var = _StringVarStub()
+            with patch.object(step2, "_open_step2_batch_segmentation_panel") as opened:
+                step2.start_batch_segmentation_for_folders([ready, already_marked])
+            rows = opened.call_args.kwargs["initial_rows"]
+            batch_root = opened.call_args.args[0]
             self.assertEqual(len(rows), 2)
             self.assertEqual(
                 {Path(row["folder"]) for row in rows},
                 {ready, already_marked},
             )
-            self.assertEqual(Path(rows[0]["image_paths"][0]), ready / "Light.img")
+            self.assertEqual(Path(rows[0]["image_paths"][0]), ready / "light.img")
             self.assertTrue(rows[1]["locked"])
             self.assertFalse(rows[1]["include"])
             self.assertEqual(rows[1]["image_paths"], [])

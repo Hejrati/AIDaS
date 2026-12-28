@@ -172,7 +172,7 @@ class Step1Frame(SidebarStepFrame):
         self._rejected_sdbs = {}
         self._accepted_sdb_scans = {}
         self._source_digest = None
-        self._preview_digests = {}
+        self._preview_records = {}
         self._light_output_sources = {}
         self._sdb_showing_saved_crop = False
         self._sdb_import_error = None
@@ -802,7 +802,7 @@ class Step1Frame(SidebarStepFrame):
         directory = self._path_key(outdir)
         owners = self.__dict__.setdefault("_light_output_sources", {})
         previews = self.__dict__.setdefault("_saved_crop_previews", {})
-        digests = self.__dict__.setdefault("_preview_digests", {})
+        records = self.__dict__.setdefault("_preview_records", {})
         stack = np.stack([img, img], axis=0)  # shape (2, H, W)
         try:
             # A sibling restored from disk must keep its own pixels when this
@@ -812,7 +812,7 @@ class Step1Frame(SidebarStepFrame):
                 sibling = self._path_key(os.path.join(outdir, previous.source))
                 if sibling not in previews and verified_crop(outdir) == previous:
                     previews[sibling] = read_analyze(os.path.join(outdir, "light"))[0].copy()
-                    digests[sibling] = previous.source_sha256
+                    records[sibling] = previous
                     self._cropped_sdb_files.add(sibling)
             with tempfile.TemporaryDirectory(dir=outdir, prefix=".aidas-") as staged:
                 write_analyze(os.path.join(staged, "light"), stack)
@@ -833,7 +833,7 @@ class Step1Frame(SidebarStepFrame):
         self._set_crop_region_summary("saved")
         owners[directory] = record
         previews[key] = img.copy()
-        digests[key] = record.source_sha256
+        records[key] = record
         self._cropped_sdb_files.add(key)
         self._saved_output_directories.add(directory)
         self._show_read_only_warning(None)
@@ -1212,7 +1212,7 @@ class Step1Frame(SidebarStepFrame):
         self.__dict__.setdefault("_accepted_sdb_scans", {})[key] = (preview.source_stamp, index)
         self._cropped_sdb_files.discard(key)
         self._saved_crop_previews.pop(key, None)
-        self.__dict__.get("_preview_digests", {}).pop(key, None)
+        self.__dict__.get("_preview_records", {}).pop(key, None)
         self._commit_sdb_import_params(info, self._native_view_params(info, view.pixels))
         self._update_sdb_crop_picker()
         self._update_image_status()
@@ -2010,9 +2010,8 @@ class Step1Frame(SidebarStepFrame):
         self._read_only_shift = None
         self._show_read_only_warning(None)
         corrected = prepared is not original
-        record = self.__dict__.get("_light_output_sources", {}).get(self._path_key(os.path.dirname(path)))
-        self._source_digest = (record.source_sha256 if record and record.matches(path)
-                               else self.__dict__.get("_preview_digests", {}).get(self._path_key(path)))
+        record = self._crop_record_for_path(os.path.dirname(os.path.abspath(path)), path)
+        self._source_digest = record.source_sha256 if record else None
         self.raw_image = None
         self._source_raw_image = None
         self._working_source_raw_image = None
@@ -2535,6 +2534,26 @@ class Step1Frame(SidebarStepFrame):
     def _included_sdbs(self, directory):
         return [path for path in self._sdb_directory_files.get(directory, ()) if self._sdb_is_in_batch(path)]
 
+    def _crop_record_for_path(self, directory, path):
+        owner = self.__dict__.get("_light_output_sources", {}).get(self._path_key(directory))
+        if owner and owner.matches(path):
+            return owner
+        return self.__dict__.get("_preview_records", {}).get(self._path_key(path))
+
+    def ready_crop_batch(self):
+        """Snapshot the current complete queue without writing crops or rescanning on tab changes."""
+        if (self.__dict__.get("_sdb_scan_pending") or self.__dict__.get("_sdb_preview")
+                or not self._all_sdb_images_saved()):
+            return frozenset()
+        batch = set()
+        for directory in self._sdb_directory_files:
+            for path in self._included_sdbs(directory):
+                record = self._crop_record_for_path(directory, path)
+                if record is None:
+                    return frozenset()
+                batch.add(record.crop_key(directory))
+        return frozenset(batch)
+
     def _adjacent_uncropped_sdb(self, current_path, direction):
         """Find an unfinished image in one direction without wrapping."""
         if not current_path:
@@ -2641,9 +2660,10 @@ class Step1Frame(SidebarStepFrame):
                     digest = owner.source_sha256
                 else:
                     crop = self._saved_crop_previews.get(key)
-                    digest = self._preview_digests.get(key)
-                    if crop is None or not digest:
+                    record = self._preview_records.get(key)
+                    if crop is None or not record:
                         raise ValueError("Reopen the SDB and save its crop before continuing.")
+                    digest = record.source_sha256
                 outputs.append(self._write_step2_crop_folder(path, crop, digest))
         return outputs
 
@@ -2693,12 +2713,12 @@ class Step1Frame(SidebarStepFrame):
             owners.pop(directory, None)
         cropped = self.__dict__.get("_cropped_sdb_files", set())
         previews = self.__dict__.get("_saved_crop_previews", {})
-        digests = self.__dict__.get("_preview_digests", {})
+        records = self.__dict__.get("_preview_records", {})
         for key in set(cropped) | set(previews):
             if self._path_key(os.path.dirname(key)) in directory_keys:
                 cropped.discard(key)
                 previews.pop(key, None)
-                digests.pop(key, None)
+                records.pop(key, None)
                 invalidated = True
         current = self.__dict__.get("current_file")
         if (current and self.__dict__.get("_processed_image_saved", False)
@@ -2739,12 +2759,12 @@ class Step1Frame(SidebarStepFrame):
         # Earlier siblings share the same output filenames, so their pixels
         # survive only in memory. Recheck those sources independently.
         expired = set()
-        for path, digest in self.__dict__.get("_preview_digests", {}).items():
+        for path, cached in self.__dict__.get("_preview_records", {}).items():
             record = verified.get(os.path.dirname(path))
             if record is None or record.matches(path):
                 continue
             try:
-                if file_sha256(path) == digest:
+                if file_sha256(path) == cached.source_sha256:
                     continue
             except OSError:
                 pass
@@ -2752,7 +2772,7 @@ class Step1Frame(SidebarStepFrame):
         for path in expired:
             self._cropped_sdb_files.discard(path)
             self._saved_crop_previews.pop(path, None)
-            self._preview_digests.pop(path, None)
+            self._preview_records.pop(path, None)
         if expired:
             notify_workflow_invalidated(self, 1)
         if ((current_directory in changed or (current and self._path_key(current) in expired))
@@ -2784,6 +2804,16 @@ class Step1Frame(SidebarStepFrame):
 
     def _send_cropped_folders_to_step2(self):
         """Start Step 2 batch segmentation for all completed Step 1 folders."""
+        outputs = self.verified_step2_folders()
+        if not outputs:
+            return
+        if not callable(self._on_batch_segment_folders):
+            messagebox.showerror("Step 2 unavailable", "Step 2 batch segmentation is unavailable.")
+            return
+        self._on_batch_segment_folders(outputs)
+
+    def verified_step2_folders(self):
+        """Prepare only the current complete batch, including shared-folder crops."""
         if self.__dict__.get("_sdb_preview") is not None:
             self._resolve_sdb_preview(False)
         stale_current = self._revalidate_saved_crop_directories()
@@ -2815,15 +2845,10 @@ class Step1Frame(SidebarStepFrame):
                 "No SDB folder contains both light.hdr and light.img yet.",
             )
             return
-        if not callable(self._on_batch_segment_folders):
-            messagebox.showerror("Step 2 unavailable", "Step 2 batch segmentation is unavailable.")
-            return
         try:
-            outputs = self._prepare_step2_folders(folders)
+            return self._prepare_step2_folders(folders)
         except (OSError, ValueError, MemoryError) as exc:
             messagebox.showerror("Cannot prepare cropped images", str(exc))
-            return
-        self._on_batch_segment_folders(outputs)
 
     def _check_sdbs_before_handoff(self):
         """Skip newly detected problems before handing shared Light crops to Step 2."""
@@ -3719,7 +3744,7 @@ class Step1Frame(SidebarStepFrame):
             # The shared pair still belongs to the user's other SDB.
             self._cropped_sdb_files.discard(key)
             self._saved_crop_previews.pop(key, None)
-            self.__dict__.get("_preview_digests", {}).pop(key, None)
+            self.__dict__.get("_preview_records", {}).pop(key, None)
             self._processed_image_saved = False
             notify_workflow_invalidated(self, 1)
         if self.raw_image is None:

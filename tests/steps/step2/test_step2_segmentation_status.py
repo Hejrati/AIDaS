@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from aidas.steps.step2_annotate import Step2Frame
+from tests.support.sdb_fixture import write_tracked_crop
 
 
 class Step2SegmentationStatusTests(unittest.TestCase):
@@ -20,6 +23,14 @@ class Step2SegmentationStatusTests(unittest.TestCase):
         folder.mkdir()
         for filename in ("Light.img", "Light.hdr"):
             (folder / filename).write_bytes(b"source")
+        return folder
+
+    def _tracked_source(self, name="source"):
+        folder = self.root / name
+        folder.mkdir()
+        source = folder / "scan.sdb"
+        source.write_bytes(b"source")
+        write_tracked_crop(source, np.ones((3, 4), dtype=np.uint16))
         return folder
 
     @staticmethod
@@ -48,7 +59,7 @@ class Step2SegmentationStatusTests(unittest.TestCase):
     def test_one_saved_side_stays_selectable_and_identifies_the_side(self):
         for side in ("nasal", "temporal"):
             with self.subTest(side=side):
-                folder = self._source(side)
+                folder = self._tracked_source(side)
                 self._segmented(folder / side)
 
                 row = self.frame._step2_batch_segmentation_row(folder)
@@ -58,10 +69,10 @@ class Step2SegmentationStatusTests(unittest.TestCase):
                 self.assertEqual(row["status"], f"Ready; segmented: {side} only")
                 self.assertEqual(row["segmented_sides"], [side])
                 self.assertEqual(row["pending"], ["Light"])
-                self.assertEqual(row["image_paths"], [str(folder / "Light.img")])
+                self.assertEqual(row["image_paths"], [str(folder / "light.img")])
 
     def test_side_folders_without_segmented_images_remain_ready(self):
-        folder = self._source()
+        folder = self._tracked_source()
         for side in ("nasal", "temporal"):
             side_folder = folder / side
             side_folder.mkdir()
@@ -97,8 +108,8 @@ class Step2SegmentationStatusTests(unittest.TestCase):
         self.assertEqual(row["status"], "Already segmented")
 
     def test_step1_handoff_uses_same_side_detection_for_explicit_folders(self):
-        both = self._source("both")
-        nasal = self._source("nasal-only")
+        both = self._tracked_source("both")
+        nasal = self._tracked_source("nasal-only")
         for side in ("nasal", "temporal"):
             self._segmented(both / side)
         self._segmented(nasal / "nasal")

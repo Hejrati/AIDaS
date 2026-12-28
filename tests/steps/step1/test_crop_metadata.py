@@ -169,12 +169,17 @@ class CropMetadataTests(unittest.TestCase):
         fresh = self._frame()
         self._scan(fresh)
         self.assertEqual(fresh._sdb_queue_progress(), (1, 2))
+        self.assertFalse(fresh.ready_crop_batch())
         self.assertTrue(fresh._open_raw(str(second)))
         self.assertIsNone(fresh.processed_image)
         self.assertTrue(fresh._crop_and_scale())
         fresh._send_cropped_folders_to_step2()
         folders, = fresh._on_batch_segment_folders.call_args.args
         self.assertEqual(len(folders), 2)
+        self.assertEqual(
+            fresh.ready_crop_batch(),
+            {verified_crop(folder, allow_parent=True).crop_key(folder) for folder in folders},
+        )
         for folder, source, expected in zip(folders, (first, second), (previous, fresh.processed_image)):
             self.assertEqual(verified_crop(folder, allow_parent=True).source, source.name)
             np.testing.assert_array_equal(Step2Frame._read_image_for_annotation(Path(folder) / "light.img")[0], expected)
@@ -182,6 +187,7 @@ class CropMetadataTests(unittest.TestCase):
         fresh._send_cropped_folders_to_step2()
         self.assertEqual(fresh._on_batch_segment_folders.call_count, 1)
         self.assertEqual(fresh._sdb_queue_progress(), (1, 2))
+        self.assertFalse(fresh.ready_crop_batch())
         self.assertIsNone(verified_crop(folders[0], allow_parent=True))
 
     def test_undo_cached_sibling_preserves_the_disk_owners_crop(self):

@@ -50,12 +50,13 @@ from aidas.ui.components import AppButton, AppRunButton
 from aidas.ui.guidance_arrow import GuidanceArrow
 from aidas.ui.prompt_cue import PromptCue
 from aidas.ui.scrolling_text import ScrollingText
+from aidas.ui.segmentation_session import SegmentationSessionPrompt
 from aidas.ui.tabs import ClosableTabView
 from aidas.ui.theme import COLOR_PAIRS, COLORS, SHAPES, TYPOGRAPHY
 from aidas.utils.batch_summary import format_batch_summary
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, find_candidate_directories, skipped_directories_warning
 from aidas.utils.worker_polling import WorkerCompletionGuard
-from aidas.utils.crop_metadata import require_current_light
+from aidas.utils.crop_metadata import MISMATCH_MESSAGE, require_current_light
 from aidas.utils.io_utils import read_analyze, read_tiff, write_analyze, scale_image
 from aidas.utils.log_paths import app_log_dir
 from aidas.utils.ui_layout import LAYOUT
@@ -108,6 +109,7 @@ MARKED_BOUNDARY_WIDTHS = {
 }
 LIGHT_MARKED_BASENAME = "Light_MARKED"
 LIGHT_SOURCE_BASENAME = "Light"
+UNVERIFIED_LIGHT_STATUS = "Unverified Light files · Select to include"
 # Keep the historical identifiers used by per-image result state. The side
 # prompt labels the LEFT edge; Step 3 analyzes to the RIGHT of the fovea, so
 # the unchanged image belongs to the opposite anatomical output folder.
@@ -631,6 +633,7 @@ class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         )
         if not folder:
             return
+        self.step_frame._step1_session_key = None
         self.root_dir = os.path.abspath(folder)
         self.rows = []
         self._show_results_table([])
@@ -725,6 +728,10 @@ class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         if not self.winfo_exists():
             return
         self.rows = rows
+        # A manually opened set of the very same verified crops needs no
+        # replacement prompt when the user returns via Step 1.
+        if rows and all(row.get("crop_key") for row in rows):
+            self.step_frame._step1_session_key = frozenset(row["crop_key"] for row in rows)
         self._scan_ready = True
         for row in rows:
             try:
@@ -828,6 +835,12 @@ class Step2Frame(SidebarStepFrame):
         super().__init__(parent)
         self.preferences = preferences
         self.source_step = source_step
+        self._step1_session_key = None
+        self._last_offered_step1_batch = None
+        self._session_prompt = None
+        self._fovea_choice = None
+        self._pending_step1_replacement = None
+        self._deferred_step1_check = False
         self.on_output_folder_changed = on_output_folder_changed
         self.on_continue_to_step3 = on_continue_to_step3
         self.is_step3_folder_active = is_step3_folder_active
@@ -1586,18 +1599,24 @@ class Step2Frame(SidebarStepFrame):
         if not replace:
             return False
 
-        if panel is not None:
+        self._discard_batch_session()
+        return True
+
+    def _discard_batch_session(self):
+        """Close only after the user has opted to replace the current session."""
+        if getattr(self, "batch_segmentation_panel", None) is not None:
             self._close_step2_batch_segmentation_panel(restore_previous=False)
-        if has_results:
+        notebook = getattr(self, "batch_results_notebook", None)
+        if notebook is not None or getattr(self, "_batch_result_states", {}):
             self._finish_batch_results_session(
                 notebook,
                 "Previous Step 2 batch session discarded.",
             )
-        return True
 
     def _open_step2_batch_segmentation_panel(self, root_dir, *, initial_rows=None):
         if not self._prepare_for_new_batch_session():
             return False
+        self._step1_session_key = None
         self._hide_annotation_tutorial()
 
         try:
@@ -1668,7 +1687,7 @@ class Step2Frame(SidebarStepFrame):
         if source_name is None or "light.hdr" not in lower_files:
             return None
         try:
-            require_current_light(os.path.join(folder, source_name))
+            record = require_current_light(os.path.join(folder, source_name))
         except ValueError:
             # Never make a stale row selectable through Override or Step 3.
             return {
@@ -1703,13 +1722,21 @@ class Step2Frame(SidebarStepFrame):
         else:
             status = "Ready"
 
+        # A standalone Analyze pair may be left over from a deleted SDB.
+        # It stays available to a user who deliberately selects it.
+        if record is None and not locked:
+            status = UNVERIFIED_LIGHT_STATUS
+            if segmented_sides:
+                status += f" ({segmented_sides[0]} saved)"
         return {
             "folder": folder,
+            "crop_key": record.crop_key(folder) if record else None,
+            "source_sdb": record.source if record else None,
             "source_image_path": self._preferred_analyze_pair_path(os.path.join(folder, source_name)),
             "step3_folders": ([folder] if directly_segmented else []) + [
                 side_folders[side] for side in segmented_sides if side in side_folders
             ],
-            "include": not locked,
+            "include": record is not None and not locked,
             "locked": locked,
             "status": status,
             "image_paths": [] if locked else [
@@ -1736,8 +1763,10 @@ class Step2Frame(SidebarStepFrame):
             if not path or not os.path.isfile(path):
                 continue
             updated = dict(row)
+            verified = bool(row.get("crop_key"))
             updated.update(
-                include=True, locked=False, status="Ready: override existing segmentation",
+                include=verified, locked=False,
+                status="Ready: override existing segmentation" if verified else UNVERIFIED_LIGHT_STATUS,
                 image_paths=[path], pending=["Light"], completed=[],
             )
             updated["values"] = {
@@ -1771,12 +1800,20 @@ class Step2Frame(SidebarStepFrame):
 
     def _start_step2_batch_segmentation_from_rows(self, rows, root_dir, core_limit=None):
         image_paths = []
+        expected_crops = {}
         seen = set()
         for row in rows:
             for path in row.get("image_paths") or []:
                 key = self._image_pair_key(path)
                 if key in seen:
                     continue
+                if row.get("crop_key"):
+                    try:
+                        require_current_light(path, expected_key=row["crop_key"])
+                    except (OSError, ValueError):
+                        messagebox.showwarning("Crop changed", MISMATCH_MESSAGE, parent=self)
+                        return
+                    expected_crops[path] = row["crop_key"]
                 seen.add(key)
                 image_paths.append(path)
 
@@ -1788,8 +1825,13 @@ class Step2Frame(SidebarStepFrame):
         self.status_var.set(f"Found {len(image_paths)} target image(s) for AI batch segmentation.")
 
         self._show_single_image_canvas()
-        manual_fovea_by_path = self._collect_folder_fovea_lines(image_paths)
+        manual_fovea_by_path = self._collect_folder_fovea_lines(image_paths, expected_crops=expected_crops)
         if manual_fovea_by_path is None:
+            replacement = self._pending_step1_replacement
+            if replacement is not None:
+                self._pending_step1_replacement = None
+                self._open_verified_batch(*replacement)
+                return
             notify_workflow_cancelled(self, 2)
             self.status_var.set("AI batch segmentation cancelled before running.")
             return
@@ -1799,6 +1841,7 @@ class Step2Frame(SidebarStepFrame):
             manual_fovea_by_path=manual_fovea_by_path,
             image_side_by_path=getattr(self, "_collected_image_side_by_path", None),
             core_limit=self._normalized_shared_core_limit(core_limit),
+            expected_crops=expected_crops,
         )
 
     @staticmethod
@@ -1889,10 +1932,67 @@ class Step2Frame(SidebarStepFrame):
             return bool(runtime_using_gpu)
         return getattr(self, "_ai_gpu_compatible", None) is True
 
-    def start_batch_segmentation_for_folders(self, folders):
-        """Run the existing Step 2 batch workflow for explicit Step 1 folders."""
+    def _has_segmentation_session(self):
+        return any((
+            getattr(self, "_batch_fovea_picker_active", False),
+            getattr(self, "batch_segmentation_panel", None) is not None,
+            getattr(self, "batch_results_notebook", None) is not None,
+            bool(getattr(self, "_batch_result_states", {})),
+            getattr(self, "image_data", None) is not None,
+        ))
+
+    def offer_step1_batch(self):
+        """On tab entry, only interrupt an existing session for a different ready batch."""
+        if self._session_prompt is not None or self.source_step is None:
+            return
+        batch = self.source_step.ready_crop_batch()
+        if not batch or batch == self._last_offered_step1_batch or batch == self._step1_session_key:
+            return
         if self._segmenter_running:
-            messagebox.showinfo("Please wait", "Segmentation is already running.")
+            self._deferred_step1_check = True
+            return
+        if self._has_segmentation_session():
+            folders = self.source_step.verified_step2_folders()
+            if folders:
+                self.start_batch_segmentation_for_folders(folders)
+
+    def _describe_session(self):
+        panel = self.batch_segmentation_panel
+        if panel is not None:
+            return os.path.basename(panel.root_dir) or panel.root_dir
+        if self.current_file:
+            return os.path.join(os.path.basename(os.path.dirname(self.current_file)),
+                                os.path.basename(self.current_file))
+        return "Segmentation results"
+
+    def _offer_session_choice(self, rows, batch):
+        def close_prompt():
+            prompt = self._session_prompt
+            self._session_prompt = None
+            prompt.destroy()
+
+        def load_new():
+            close_prompt()
+            # The user may have left the prompt open while files were replaced.
+            self.start_batch_segmentation_for_folders([row["folder"] for row in rows], replace_key=batch)
+
+        first = rows[0]
+        label = os.path.join(os.path.basename(first["folder"]), first["source_sdb"])
+        if len(batch) > 1:
+            label += f"  (+{len(batch) - 1} more)"
+        self._session_prompt = SegmentationSessionPrompt(
+            self.canvas_area, current=self._describe_session(), incoming=label,
+            on_continue=close_prompt, on_load=load_new,
+        )
+        self._last_offered_step1_batch = batch
+
+    def start_batch_segmentation_for_folders(self, folders, *, replace_key=None):
+        """Accept exactly the verified Step 1 queue, never a scan of its parent."""
+        if getattr(self, "_session_prompt", None) is not None:
+            return
+        if self._segmenter_running:
+            self._deferred_step1_check = True
+            self.status_var.set("Segmentation is running. New Step 1 images will be checked when it finishes.")
             return
         if not os.path.isfile(self.aidas_model_path):
             messagebox.showerror(
@@ -1907,41 +2007,60 @@ class Step2Frame(SidebarStepFrame):
         for folder in folders or ():
             folder = os.path.abspath(str(folder))
             key = os.path.normcase(folder)
-            if key in seen or not os.path.isdir(folder):
+            if key in seen:
                 continue
             seen.add(key)
             normalized_folders.append(folder)
             try:
                 row = self._step2_batch_segmentation_row(folder)
             except OSError:
-                continue
-            if row is None:
-                continue
+                row = None
+            if not row or not row.get("crop_key"):
+                messagebox.showwarning("Crop unavailable", MISMATCH_MESSAGE, parent=self)
+                return
             rows.append(row)
 
-        if not rows:
+        batch = frozenset(row["crop_key"] for row in rows)
+        source = getattr(self, "source_step", None)
+        if (not batch or len(batch) != len(rows)
+                or (source is not None and batch != source.ready_crop_batch())
+                or (replace_key is not None and batch != replace_key)):
             messagebox.showwarning(
-                "Batch Step 2",
-                "No folders are ready for segmentation. No Light.img files were found.",
+                "Step 1 batch changed",
+                "Return to Step 1 and check the current crops before continuing.", parent=self,
             )
             return
+        if self._has_segmentation_session():
+            if batch == self._step1_session_key:
+                return
+            if replace_key is None:
+                self._offer_session_choice(rows, batch)
+                return
 
         try:
             root_dir = os.path.commonpath(normalized_folders)
         except ValueError:
             root_dir = os.path.dirname(rows[0]["folder"])
-        # Reuse the normal confirmation panel so Step 1 handoffs expose the
-        # same maximum-core selector as folder-scanned batches.
-        opened = self._open_step2_batch_segmentation_panel(
-            root_dir,
-            initial_rows=rows,
-        )
-        if opened is not False:
+        if getattr(self, "_batch_fovea_picker_active", False):
+            # Let the fovea/side wait unwind and remove its controls before
+            # mounting another panel. This is a switch, not a workflow exit.
+            self._pending_step1_replacement = (root_dir, rows, batch)
+            self._fovea_choice.set("cancel")
+            return
+        self._open_verified_batch(root_dir, rows, batch)
+
+    def _open_verified_batch(self, root_dir, rows, batch):
+        if self._has_segmentation_session():
+            self._discard_batch_session()
+            if self.image_data is not None:
+                self._clear_image_display()
+        if self._open_step2_batch_segmentation_panel(root_dir, initial_rows=rows):
+            self._step1_session_key = self._last_offered_step1_batch = batch
             self.status_var.set(
                 f"Received {len(rows)} cropped folder(s) from Step 1 for batch segmentation."
             )
 
-    def _collect_folder_fovea_lines(self, image_paths):
+    def _collect_folder_fovea_lines(self, image_paths, *, expected_crops=None):
         """Collect the two required inputs for every image, in order.
 
         Each image must have its fovea confirmed before the Temporal/Nasal
@@ -2297,6 +2416,7 @@ class Step2Frame(SidebarStepFrame):
         prompt_label.pack(side="left", fill="x", expand=True, padx=(8, 0), pady=8)
 
         self._batch_fovea_picker_active = True
+        self._fovea_choice = next_var
         self._hide_annotation_tutorial()
 
         try:
@@ -2305,7 +2425,7 @@ class Step2Frame(SidebarStepFrame):
                 self.update_idletasks()
                 
                 try:
-                    image_data = self._load_image_from_path(path)
+                    image_data = self._load_image_from_path(path, expected_key=(expected_crops or {}).get(path))
                 except (OSError, ValueError, RuntimeError) as exc:
                     messagebox.showerror(
                         "Image could not be prepared",
@@ -2359,6 +2479,7 @@ class Step2Frame(SidebarStepFrame):
             if layout_job is not None:
                 temp_frame.after_cancel(layout_job)
             self._batch_fovea_picker_active = False
+            self._fovea_choice = None
             guidance_arrow.destroy()
             temp_frame.destroy()
             if overlay_frame.winfo_exists():
@@ -2431,27 +2552,27 @@ class Step2Frame(SidebarStepFrame):
         self._show_image(img, display_path)
         return True
 
-    def _load_image_from_path(self, path):
+    def _load_image_from_path(self, path, *, expected_key=None):
         """Read an image file from disk and return a 2-D numpy array.
 
         Supports Analyze (.hdr/.img), TIFF stacks, and standard images
         (PNG/JPEG). For multi-frame inputs a single slice is returned
         (the first frame). 16-bit sources are preserved for annotation.
         """
-        image, template, source_was_8bit = self._read_image_for_annotation(path)
+        image, template, source_was_8bit = self._read_image_for_annotation(path, expected_key=expected_key)
         self._input_analyze_template = template
         self._source_was_8bit = source_was_8bit
         return image
 
     @classmethod
-    def _read_image_for_annotation(cls, path):
+    def _read_image_for_annotation(cls, path, *, expected_key=None):
         """Read an image file without mutating Step 2 UI state."""
         ext = os.path.splitext(path)[1].lower()
         template = None
         if ext in {".hdr", ".img"}:
             # Recheck when opening the fovea picker and again when the worker
             # reads the image. The files may have changed since folder discovery.
-            require_current_light(path)
+            require_current_light(path, expected_key=expected_key)
             data = read_analyze(path)
             template = cls._analyze_template_from_data(data)
         elif ext in {".tif", ".tiff"}:
@@ -4929,6 +5050,9 @@ class Step2Frame(SidebarStepFrame):
         if not self._segmenter_running:
             self._active_ai_core_limit = 0
             self._active_ai_using_gpu = False
+            if getattr(self, "_deferred_step1_check", False):
+                self._deferred_step1_check = False
+                self.after_idle(lambda: self.offer_step1_batch() if self.winfo_ismapped() else None)
         if running:
             if hasattr(self, "batch_ai_button"):
                 self._set_control_enabled(self.batch_ai_button, False)
@@ -5346,6 +5470,7 @@ class Step2Frame(SidebarStepFrame):
         manual_fovea_by_path=None,
         image_side_by_path=None,
         core_limit=None,
+        expected_crops=None,
     ):
         """Run AI_ForAIDAS predictions for multiple images and preview them in tabs."""
         if self._segmenter_running:
@@ -5451,6 +5576,7 @@ class Step2Frame(SidebarStepFrame):
                 manual_fovea_by_key,
                 orientation_by_key,
             ),
+            kwargs={"expected_crops": expected_crops},
             daemon=True,
         )
         self._ai_cancel_event = threading.Event()
@@ -5476,6 +5602,7 @@ class Step2Frame(SidebarStepFrame):
         orientation_by_key=None,
         *,
         current_image_state=None,
+        expected_crops=None,
     ):
         results = []
         failures = []
@@ -5560,7 +5687,9 @@ class Step2Frame(SidebarStepFrame):
                             else current_image_state.get("source_snapshot")
                         )
                         if current_image_state is None:
-                            image, template, _source_was_8bit = self._read_image_for_annotation(path)
+                            image, template, _source_was_8bit = self._read_image_for_annotation(
+                                path, expected_key=(expected_crops or {}).get(path),
+                            )
                         else:
                             require_current_light(path)
                             image = current_image_state["image"]

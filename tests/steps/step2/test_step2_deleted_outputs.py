@@ -112,8 +112,9 @@ class Step2DeletedOutputsTests(unittest.TestCase):
         for side in ("nasal", "temporal"):
             shutil.rmtree(self.folder / side)
         row = frame._step2_batch_segmentation_row(self.folder)
-        self.assertTrue(row["include"])
-        self.assertEqual(row["status"], "Ready")
+        self.assertFalse(row["locked"])
+        self.assertFalse(row["include"])
+        self.assertIn("Unverified", row["status"])
         self.assertFalse((self.folder / "nasal").exists())
 
     def test_saving_original_light_updates_its_snapshot_for_another_explicit_save(self):

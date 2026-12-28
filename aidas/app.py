@@ -1416,6 +1416,11 @@ class AIDaSApp(ctk.CTk):
         self._refresh_image_path_status()
         self._sync_workflow_progress_strip()
 
+        if selected_index == 2 and not self.__dict__.get("_opening_step1_batch"):
+            step2 = self.__dict__.get("step2")
+            if step2 is not None:
+                step2.offer_step1_batch()
+
         step5 = self.__dict__.get("step5")
         if step5 is not None:
             try:
@@ -1770,9 +1775,13 @@ class AIDaSApp(ctk.CTk):
         if step2 is None:
             return
         self._advance_workflow_progress(1)
-        self.notebook.select(step2)
-        self.update_idletasks()
-        step2.start_batch_segmentation_for_folders(folders)
+        self._opening_step1_batch = True
+        try:
+            self.notebook.select(step2)
+            self.update_idletasks()
+            step2.start_batch_segmentation_for_folders(folders)
+        finally:
+            self._opening_step1_batch = False
 
     def _on_step2_output_folder_changed(self, folder) -> None:
         """Keep Step 3 pointed at Step 2's MARKED output folder."""

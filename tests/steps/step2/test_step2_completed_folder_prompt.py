@@ -6,8 +6,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 import customtkinter as ctk
+import numpy as np
 
 from aidas.steps.step2_annotate import Step2BatchSegmentationSelectionPanel, Step2Frame
+from tests.support.sdb_fixture import write_tracked_crop
 
 
 class Step2CompletedFolderPromptTests(unittest.TestCase):
@@ -99,6 +101,9 @@ class Step2CompletedFolderPromptTests(unittest.TestCase):
         self.root.update()
         self.assertIsNone(panel.processed_notice)
         self.assertTrue(panel.next_button.winfo_viewable())
+        self.assertIn("disabled", panel.next_button.state())
+        self.assertEqual(panel.table.selected_rows(), [])
+        panel.table._toggle_all_ready()
         self.assertNotIn("disabled", panel.next_button.state())
         self.assertTrue(panel.hide_processed_check.winfo_viewable())
         self.assertNotIn("disabled", panel.hide_processed_check.state())
@@ -145,19 +150,28 @@ class Step2CompletedFolderPromptTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(panel.table.winfo_viewable())
         self.assertTrue(panel.next_button.winfo_viewable())
+        self.assertIn("disabled", panel.next_button.state())
+        self.assertIn("Unverified", panel.rows[0]["status"])
+        self.assertEqual(panel.table.selected_rows(), [])
+        panel.table._toggle_all_ready()
         self.assertNotIn("disabled", panel.next_button.state())
         self.assertNotIn("disabled", panel.hide_processed_check.state())
         self.assertEqual(panel.table.selected_rows()[0]["folder"], str(selected))
 
     def test_mixed_and_empty_scans_keep_normal_selection(self):
         self._source(self.folder / "complete", marked=True)
-        self._source(self.folder / "ready")
+        self._source(self.folder / "legacy")
+        source = self.folder / "ready" / "scan.sdb"
+        source.parent.mkdir()
+        source.write_bytes(b"source")
+        write_tracked_crop(source, np.ones((4, 5), dtype=np.uint16))
         rows = self.frame._scan_step2_batch_segmentation_folders(self.folder)[0]
         panel = self._panel(rows)
         self.assertIsNone(panel.processed_notice)
         self.assertTrue(panel.hide_processed_check.winfo_viewable())
         self.assertNotIn("disabled", panel.hide_processed_check.state())
         self.assertEqual(len(panel.table.selected_rows()), 1)
+        self.assertEqual(panel.table.selected_rows()[0]["folder"], str(source.parent))
         self.assertTrue(panel.next_button.winfo_viewable())
         panel._scan_done([], 0, 0, [])
         self.assertIsNone(panel.processed_notice)

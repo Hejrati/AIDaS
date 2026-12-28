@@ -40,6 +40,14 @@ class CropRecord:
     def matches(self, source) -> bool:
         return os.path.normcase(self.source) == os.path.normcase(os.path.basename(source))
 
+    def crop_key(self, folder) -> tuple[str, str, str, str]:
+        """Identify the same source and pixels in a shared or per-SDB folder."""
+        directory = Path(folder).absolute()
+        if self.source_in_parent:
+            directory = directory.parent
+        return (os.path.normcase(str(directory / self.source)), self.source_sha256,
+                self.image_sha256, self.header_sha256)
+
 
 def stage_crop_record(folder, source, expected_digest, *, source_in_parent=False) -> CropRecord:
     """Write a record in the staging directory before publishing any outputs."""
@@ -100,7 +108,7 @@ def verified_crop(folder, *, allow_parent=False) -> CropRecord | None:
     return None
 
 
-def require_current_light(path) -> None:
+def require_current_light(path, *, expected_key=None) -> CropRecord | None:
     """Also protect Step 2's direct folder picker and delayed batch reads.
 
     Standalone Analyze inputs with no SDB or AIDaS metadata are still supported.
@@ -109,8 +117,10 @@ def require_current_light(path) -> None:
     if path.name.lower() not in {"light.img", "light.hdr"}:
         return
     folder = path.parent
-    if (not _individual_folder(folder) and not os.path.lexists(folder / METADATA_NAME)
+    if (expected_key is None and not _individual_folder(folder) and not os.path.lexists(folder / METADATA_NAME)
             and not any(p.suffix.lower() == ".sdb" and p.is_file() for p in folder.iterdir())):
         return
-    if verified_crop(folder, allow_parent=True) is None:
+    record = verified_crop(folder, allow_parent=True)
+    if record is None or (expected_key is not None and record.crop_key(folder) != expected_key):
         raise ValueError(MISMATCH_MESSAGE)
+    return record

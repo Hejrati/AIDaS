@@ -118,9 +118,20 @@ the crop may predate these checks. Step 1 leaves the files in place until
 you click **Crop & Scale** to replace them. To preserve previous work, copy
 the new SDB into a separate empty folder and crop it there.
 
-Step 2 checks the files again before loading a crop. Its folder picker marks
-unverified crops in red and disables selection. Standalone Analyze pairs in
-folders without an SDB or a crop record remain supported.
+**Go to Step 2** loads only the verified crops from the current Step 1 batch.
+Review the selection and choose **Run** as usual. Step 2 checks the crops
+again before image selection and segmentation.
+
+If a different batch is already open, **Previous Segmentation Session Detected**
+appears on the canvas. **Continue Previous Session** keeps the open images and
+edits. **Load New Images** rechecks the new batch, then closes the old session
+and discards its unsaved changes. You can also switch using **Go to Step 2**
+after choosing to continue.
+
+In the separate Step 2 folder picker, a crop that fails verification appears in
+red and cannot be selected. Standalone Analyze pairs in folders with neither
+an SDB nor a crop record start unchecked. Select them manually if you intend
+to use them.
 
 For supported Heidelberg CMDb files, Step 1 reads the native width, height,
 16-bit encoding, and pixel offset. It places the infrared image and auxiliary

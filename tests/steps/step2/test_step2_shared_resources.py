@@ -131,6 +131,7 @@ class Step2SharedResourceTests(unittest.TestCase):
             manual_fovea_by_path={},
             image_side_by_path=None,
             core_limit=2,
+            expected_crops={},
         )
 
     def test_single_image_worker_receives_the_automatic_fallback_budget(self):
