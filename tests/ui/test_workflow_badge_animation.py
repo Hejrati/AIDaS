@@ -41,6 +41,32 @@ class WorkflowBadgeAnimationTests(unittest.TestCase):
         self.strip.set_workflow_state({0}, 1)
         self.root.update()
 
+    def test_pre_analysis_has_a_separate_zero_badge_outside_the_five_steps(self):
+        badge = self.strip.pre_analysis_badge
+        divider = self.strip.pre_analysis_divider
+        first = self.strip.circles[0]
+        self.assertEqual(len(self.strip.circles), 5)
+        self.assertLess(badge.cget("corner_radius"), badge.cget("height") / 2)
+        self.assertLess(badge.winfo_rootx() + badge.winfo_width(), divider.winfo_rootx())
+        self.assertLess(divider.winfo_rootx() + divider.winfo_width(), first.winfo_rootx())
+        for mode in ("Dark", "Light"):
+            with self.subTest(mode=mode):
+                apply_appearance_mode(mode, root=self.root)
+                self.strip.set_workflow_state({0}, -1)
+                self.root.update()
+                self.assertEqual(badge.cget("text"), "0")
+                self.assertEqual(badge.cget("fg_color"), COLOR_PAIRS["pre_analysis"])
+                self.assertNotEqual(badge.cget("fg_color"), COLOR_PAIRS["primary"])
+                self.assertEqual(first.itemcget(first.text_id, "text"), "\u2713")
+                self.assertIn("E2E pre-analysis", self.strip.workflow_progress_label.cget("text"))
+
+                self.strip.set_completed_steps(5)
+                self.root.update()
+                self.assertEqual(badge.cget("text"), "0")
+                self.assertEqual(badge.cget("fg_color"), COLOR_PAIRS["pre_analysis_soft"])
+                self.assertEqual(self.strip.workflow_progress_label.cget("text"),
+                                 "Workflow complete: 5 of 5 steps")
+
     def test_status_icons_and_badge_geometry_stay_fixed_during_the_pulse(self):
         circle = self.strip.circles[0]
         self.assertEqual(circle.itemcget(circle.text_id, "text"), "\u2713")
@@ -122,7 +148,7 @@ class WorkflowBadgeAnimationTests(unittest.TestCase):
     def test_delayed_pulse_finishes_without_replaying_frames_or_creating_widgets(self):
         callbacks = []
         with (
-            mock.patch("aidas.ui.components.time.monotonic", return_value=10) as clock,
+            mock.patch("aidas.ui.workflow_progress.time.monotonic", return_value=10) as clock,
             mock.patch.object(self.strip, "after", side_effect=self._capture_timer(callbacks)) as after,
             mock.patch.object(self.strip, "after_cancel"),
             mock.patch.object(self.strip, "update_idletasks", side_effect=AssertionError("Nested idle flush")),
@@ -145,7 +171,7 @@ class WorkflowBadgeAnimationTests(unittest.TestCase):
         self.strip.set_workflow_state({0, 1}, 2)
         callbacks = []
         with (
-            mock.patch("aidas.ui.components.time.monotonic", return_value=10) as clock,
+            mock.patch("aidas.ui.workflow_progress.time.monotonic", return_value=10) as clock,
             mock.patch.object(self.strip, "after", side_effect=self._capture_timer(callbacks)),
             mock.patch.object(self.strip, "after_cancel") as cancel,
         ):

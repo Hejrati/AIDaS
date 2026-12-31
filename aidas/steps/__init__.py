@@ -2,7 +2,6 @@
 
 from importlib import import_module
 
-__all__ = ["PreAnalysisFrame", "Step1Frame", "Step2Frame", "Step3Frame", "Step5Frame"]
 _FRAME_MODULES = {
     "PreAnalysisFrame": "pre_analysis",
     "Step1Frame": "step1_resize_raw",
@@ -10,9 +9,11 @@ _FRAME_MODULES = {
     "Step3Frame": "step3_flatten",
     "Step5Frame": "step5_compile",
 }
+__all__ = list(_FRAME_MODULES)
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> type:
+    """Load and cache a frame only when its public name is first requested."""
     module_name = _FRAME_MODULES.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

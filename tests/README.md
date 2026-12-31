@@ -34,6 +34,25 @@ Group by the behavior under test. Import reusable fixtures from `tests.support`,
 not from another `test_*.py` module. `tests.support.paths.PROJECT_ROOT` locates
 assets and subprocess working directories independently of test nesting.
 
+## Shared UI and workflow checks
+
+Pull requests and pushes to main run Ruff on the shared UI, workflow steps, and their tests.
+To reproduce that check locally, use Ruff in a development environment.
+
+```powershell
+python -m pip install ruff==0.12.0
+python -m ruff check --isolated --target-version py311 aidas/ui aidas/steps tests/ui tests/steps
+```
+
+Run the suites one at a time on a desktop.
+
+```powershell
+python -m unittest discover -s tests/ui -t .
+python -m unittest discover -s tests/steps -t .
+```
+
+Keep other GUI tests idle while they run so keyboard focus stays in the test window.
+
 ## Focused runs
 
 ```powershell
@@ -46,6 +65,25 @@ Folders describe features, not execution requirements. Some modules combine
 headless checks with GUI or integration tests. GUI cases require a working Tk
 installation and desktop; Windows caption tests additionally require Windows.
 Tests with unavailable optional runtimes may skip, as reported by unittest.
+
+## Debugging a Step 1 scan in VS Code
+
+In **Run and Debug → Breakpoints**, keep **Uncaught Exceptions** enabled.
+Enable **User Uncaught Exceptions** to catch failures that escape into Tk.
+**Raised Exceptions** pauses before Python runs a matching handler. Turn it
+off for routine debugging or press **F5** to continue through a handled event.
+
+| Event | What to check |
+| --- | --- |
+| `FileNotFoundError` for `.aidas-crop.json` | A new SDB folder has no crop record. Step 1 skips verification until the record and both Light files are present. If a saved crop lost its record, restore the matching files together or use **Crop & Scale** again. Back up any previous outputs before replacing them. |
+| `queue.Empty` in a worker poll | The UI checked before the worker posted its result. The next poll retries. If the UI reports a failed scan, inspect `_sdb_scan_error` in `_poll_sdb_scan`. |
+| `GeneratorExit` in a generator expression | A search such as `any()` or `next()` finished early. Python closes the generator automatically. No action is needed. |
+| Tk `invalid command name` in an `after` script | A timer outlived its widget. Cancel pending layout work before destroying the widget. Only CustomTkinter windows need a second icon or caption update. |
+| `TclError` loading `init.tcl` or `tk.tcl` | Check that the selected Python environment can load Tk from the desktop with `python -m tkinter`. If this works, compare the failing test runner's interpreter and access to the Tcl/Tk library directories. |
+
+Check `~/.aidas/diagnostics/session.log` for uncaught errors and error dialogs.
+Run `python -m unittest tests.steps.step1.test_crop_metadata -v` to check
+missing, incomplete and changed crops without modifying the example folders.
 
 ## R integration
 

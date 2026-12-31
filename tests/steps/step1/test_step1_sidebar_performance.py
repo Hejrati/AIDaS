@@ -3,6 +3,7 @@ import queue
 import tempfile
 import threading
 from types import SimpleNamespace
+from tkinter import ttk
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ import numpy as np
 from scipy.signal import find_peaks
 
 from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
+from aidas.ui.theme import COLORS, configure_ttk_styles
 from aidas.utils.crop_metadata import CropRecord
 from aidas.utils.bright_pixels import _occupied_intensities, detect_bright_pixels_in_bands
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, find_sdb_directories
@@ -262,7 +264,7 @@ class SidebarScanTests(unittest.TestCase):
 
         self.assertEqual(frame._rejected_sdbs, {multiple: _SdbProblem.MULTIPLE})
         self.assertFalse(frame._sdb_image_is_saved("root", paths[1]))
-        frame.sdb_listbox.selection_set.assert_called_once_with(1)
+        frame.sdb_listbox.select_index.assert_called_once_with(1)
         frame._preview_selected_sdb.assert_called_once()
 
         frame._preview_selected_sdb.reset_mock()
@@ -271,6 +273,57 @@ class SidebarScanTests(unittest.TestCase):
         }))
         frame._poll_sdb_scan(events, threading.Event(), "root", None, True)
         frame._preview_selected_sdb.assert_not_called()
+
+    def test_multiscan_row_matches_legend_after_save_refresh_and_undo(self):
+        root = ctk.CTk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        style = ttk.Style(root)
+        configure_ttk_styles(style)
+        with patch.object(Step1Frame, "refresh_sdb_list"):
+            frame = Step1Frame(root)
+        tree = frame.sdb_listbox
+        for item, (label, status) in zip(frame.sdb_status_legend.winfo_children(), (
+            ("Cropped", "success"), ("Needs attention", "warning"), ("Invalid", "danger"),
+            ("Uncropped", "uncropped"),
+        ), strict=True):
+            marker, caption = item.winfo_children()
+            self.assertEqual(caption.cget("text"), label)
+            icon = tree.status_icon(status)
+            self.assertEqual(icon.width(), icon.height())
+            self.assertGreater(icon.width(), 0)
+            self.assertEqual(tree.tk.splitlist(marker.cget("image")), (str(icon),))
+            self.assertEqual(tree.tk.splitlist(tree.tag_configure(status, "image")), (str(icon),))
+
+        def assert_color(expected):
+            status, = tree.item("0", "tags")
+            self.assertEqual(str(tree.tag_configure(status, "foreground")), expected)
+            self.assertEqual(style.lookup(tree.cget("style"), "background", ("selected",)), expected)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "two_oct_scans.sdb"
+            words = np.full((80, 100), 9950, dtype=np.uint16)
+            path.write_bytes(build_cmdb([
+                oct_chunk(100, 80, words), oct_chunk(100, 80, words + 15, slice_id=2),
+            ]))
+            frame.sdb_dir_var.set(directory)
+            frame._sdb_directory_files = {directory: [str(path)]}
+            self.assertFalse(frame._open_raw(str(path)))
+            frame.sdb_preview_scan_var.set("2")
+            self.assertTrue(frame._continue_sdb_preview())
+            assert_color(COLORS.warning)
+            start, width, height = frame._crop_oct_layout
+            frame._set_roi_and_entries(0, start // frame.raw_image.shape[1], width, height)
+            self.assertTrue(frame._crop_and_scale())
+            assert_color(COLORS.success)
+            self.assertEqual(frame.sdb_listbox.curselection(), (0,))
+            self.assertIn("Multiple OCT scans", frame.sdb_listbox.set("0", "filename"))
+            frame._refresh_sdb_progress_colors()
+            assert_color(COLORS.success)
+            frame._render_sdb_directories()
+            assert_color(COLORS.success)
+            self.assertTrue(frame._reset())
+            assert_color(COLORS.warning)
 
     def test_folder_switch_changes_only_two_list_rows_and_keeps_completion_colors(self):
         root = ctk.CTk()

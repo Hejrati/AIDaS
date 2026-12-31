@@ -135,15 +135,17 @@ def _read_image(stream: BinaryIO, size: int, record: _Record) -> bytes:
     return payload
 
 
-def read_e2e_preview(archive: E2EArchive, scan: E2EScan) -> tuple[np.ndarray, np.ndarray | None]:
-    """Return native OCT words and the corresponding 8-bit infrared image."""
+def read_e2e_preview(
+    archive: E2EArchive, scan: E2EScan, *, include_infrared: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Read the native OCT words, optionally skipping an already loaded infrared image."""
     archive.check_source(scan)
     size = archive.stamp[0]
     infrared = None
     with archive.path.open("rb") as stream:
         oct_bytes = _read_image(stream, size, scan.oct_record)
         oct_image = np.frombuffer(oct_bytes, "<u2", offset=_IMAGE.size).reshape(scan.height, scan.width)
-        if scan.companions[0]:
+        if include_infrared and scan.companions[0]:
             ir_bytes = _read_image(stream, size, scan.companions[0])
             height, width = _IMAGE.unpack_from(ir_bytes)[3:]
             infrared = np.frombuffer(ir_bytes, np.uint8, offset=_IMAGE.size).reshape(height, width)

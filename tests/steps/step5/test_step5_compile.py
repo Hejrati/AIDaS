@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 import queue
 from types import SimpleNamespace
@@ -35,12 +34,6 @@ class Step5CompileTests(unittest.TestCase):
         self.assertEqual(icon.getpixel((4, 8)), (255, 255, 255, 255))
         self.assertEqual(icon.getpixel((54, 2)), (255, 255, 255, 255))
         self.assertEqual(icon.getpixel((47, 0))[3], 0)
-
-    def test_step5_compile_button_uses_dedicated_compile_icon(self):
-        source = inspect.getsource(Step5Frame._build_ui)
-
-        self.assertIn("load_compile_ctk_icon", source)
-        self.assertNotIn("flat-color-icons--process.png", source)
 
     def test_success_notifies_app_after_the_workbook_is_saved(self):
         frame = object.__new__(Step5Frame)

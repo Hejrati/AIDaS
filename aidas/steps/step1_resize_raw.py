@@ -15,14 +15,16 @@ import tkinter as tk
 from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
 import customtkinter as ctk
 
 from aidas.canvas.image_canvas import ImageCanvas
+from aidas.utils.cloud_storage import cloud_read_error, is_cloud_path
 from aidas.utils.crop_metadata import (
-    METADATA_NAME, file_sha256, stage_crop_record, verified_crop,
+    LegacyCropRecord, METADATA_NAME, file_sha256, stage_crop_record, verified_crop,
 )
 from aidas.utils.bright_pixels import (
     BrightPixelDetection,
@@ -31,7 +33,9 @@ from aidas.utils.bright_pixels import (
 )
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, find_sdb_directories, skipped_directories_warning
 from aidas.utils.worker_polling import WorkerCompletionGuard
+from aidas.ui.bindings import unbind_callback
 from aidas.ui.path_entry import bind_path_entry
+from aidas.ui.sdb_image_list import SDB_STATUS_COLORS, SdbImageList
 from aidas.utils.io_utils import read_analyze, read_raw_oct, scale_image, write_analyze
 from aidas.utils.oct_alignment import detect_lateral_shift
 from aidas.utils.oct_crop import detect_oct_crop, map_oct_crop_to_raw
@@ -40,6 +44,7 @@ from aidas.utils.sdb_reader import (
 )
 from aidas.ui.components import AppButton, AppOptionMenu, AppSplitButton
 from aidas.ui.bright_pixel_notice import BrightPixelNotice
+from aidas.ui.canvas_prompt import CanvasWarning, PromptLayout, SourceErrorPrompt
 from aidas.ui.theme import COLOR_PAIRS, CONTROLS, SHAPES, TYPOGRAPHY
 from aidas.utils.ui_layout import COLORS, LAYOUT
 from aidas.utils.ui_utils import (
@@ -66,11 +71,34 @@ DEFAULT_ROI_HEIGHT = 128
 SAVED_OUTPUT_FILENAMES = frozenset(("light.hdr", "light.img"))
 
 
+def _write_light_pair(directory: str, crop: np.ndarray) -> None:
+    """Write two identical Analyze slices without allocating a second plane."""
+    # Match the native byte order used by np.stack, including for swapped inputs.
+    plane = np.asarray(crop, dtype=crop.dtype.newbyteorder("="))
+    write_analyze(os.path.join(directory, "light"), np.broadcast_to(plane, (2, *plane.shape)))
+
+
+@dataclass(frozen=True)
+class _SdbQueueSummary:
+    """Progress and neighboring unfinished (folder, row, path) entries."""
+
+    saved: int
+    total: int
+    previous: tuple[str, int, str] | None
+    following: tuple[str, int, str] | None
+
+
 class _SdbProblem(Enum):
     MULTIPLE = "Multiple OCT scans"
     MULTIPLE_SHIFTED = "Multiple OCT scans, shifted OCT"
     SHIFTED = "Shifted OCT"
     UNREADABLE = "Unreadable SDB"
+    CLOUD = "Local copy required"
+
+    @property
+    def severity(self):
+        """Only a multi-scan file without a shift is an advisory warning."""
+        return "warning" if self is _SdbProblem.MULTIPLE else "danger"
 
 
 @dataclass(frozen=True)
@@ -213,17 +241,6 @@ class Step1Frame(SidebarStepFrame):
         )
         self.canvas_toolbar.pack(fill="x", pady=(0, LAYOUT.space_sm))
 
-        # self.canvas_roi_toolbar = ttk.Frame(
-        #     right,
-        #     style="AIDaS.ContentHeader.TFrame",
-        #     padding=(LAYOUT.space_md, LAYOUT.space_sm),
-        # )
-        # self.canvas_roi_toolbar.pack(
-        #     side="bottom",
-        #     fill="x",
-        #     pady=(LAYOUT.space_sm, 0),
-        # )
-
         self.image_canvas = ImageCanvas(
             right,
             on_roi_change=self._on_roi_changed,
@@ -233,14 +250,7 @@ class Step1Frame(SidebarStepFrame):
             auto_fit_on_resize=True,
         )
         self.image_canvas.pack(fill="both", expand=True)
-        self.read_only_warning = ctk.CTkLabel(
-            self.image_canvas, fg_color=COLOR_PAIRS["danger_soft"],
-            bg_color=self.image_canvas.canvas.cget("background"),
-            text_color=COLOR_PAIRS["danger"], corner_radius=SHAPES.corner_radius_md,
-            font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size,
-                             weight=TYPOGRAPHY.semibold_weight),
-            justify="center", padx=LAYOUT.space_md, pady=LAYOUT.space_sm,
-        )
+        self.sdb_warning = CanvasWarning(self.image_canvas.canvas)
         self._build_sdb_preview_prompt()
         self._build_sdb_crop_picker()
 
@@ -302,7 +312,7 @@ class Step1Frame(SidebarStepFrame):
         self._endian_tooltip = HoverToolTip(self.endian_checkbox, "Can affect visualization for some offsets")
 
         # ── SDB Work Queue ──
-        sdb_section = self.add_sidebar_section("SDB Files", pady=(5, 5))
+        sdb_section = self.add_sidebar_section("SDB Files", body_bottom_padding=0, pady=(5, 5))
         sdb = sdb_section.body
         parent_dir_header = ttk.Frame(sdb)
         parent_dir_header.pack(fill="x", pady=(0, 2))
@@ -339,19 +349,6 @@ class Step1Frame(SidebarStepFrame):
         self.search_btn = dir_buttons["browse"]
         self.home_btn = dir_buttons["home"]
         self.refresh_btn = dir_buttons["refresh"]
-
-        # Search controls intentionally removed from the Step 1 UI.
-        # filt_frame = ttk.Frame(sdb)
-        # filt_frame.pack(fill="x", pady=(0, 4))
-        # ttk.Label(filt_frame, text="Search:").pack(side="left")
-        # self.sdb_filter_var = tk.StringVar(value="")
-        # self.sdb_search_entry = ttk.Entry(
-        #     filt_frame,
-        #     textvariable=self.sdb_filter_var,
-        # )
-        # self.sdb_search_entry.pack(
-        #     side="left", fill="x", expand=True, padx=(6, 0)
-        # )
 
         self.sdb_scan_more_label = ttk.Label(
             sdb,
@@ -421,13 +418,15 @@ class Step1Frame(SidebarStepFrame):
         ).pack(side="left", padx=(8, 0))
         lb_frame = ttk.Frame(sdb)
         lb_frame.pack(fill="both", expand=True, pady=(0, 6))
-        self.sdb_listbox = tk.Listbox(lb_frame, height=5, selectmode="browse", relief="flat", highlightthickness=1)
+        self.sdb_listbox = SdbImageList(lb_frame)
         lb_scroll = ttk.Scrollbar(lb_frame, orient="vertical", command=self.sdb_listbox.yview)
         self.sdb_listbox.configure(yscrollcommand=lb_scroll.set)
         self.sdb_listbox.pack(side="left", fill="both", expand=True)
         lb_scroll.pack(side="right", fill="y")
-        self.sdb_listbox.bind("<Double-1>", lambda e: self._open_selected_sdb())
-        self.sdb_listbox.bind("<<ListboxSelect>>", self._on_sdb_list_select)
+        self.sdb_listbox.bind("<Double-1>", self._open_sdb_row)
+        self.sdb_listbox.bind("<<TreeviewSelect>>", self._on_sdb_list_select, add="+")
+
+        self._build_sdb_status_legend(sdb)
 
         # Keep folder selection and the work queue first. Track summaries
         # without displaying messages below the import controls.
@@ -456,44 +455,13 @@ class Step1Frame(SidebarStepFrame):
         self._update_import_settings_summary()
         self.sdb_params_section.toggle()
 
-        # Navigation is available in the canvas toolbar below.
-        # nav_frame = ttk.Frame(sdb)
-        # nav_frame.pack(fill="x")
-        # ttk.Button(nav_frame, text="◀ Prev", command=self._prev_sdb).pack(
-        #     side="left", expand=True, fill="x", padx=(0, 4)
-        # )
-        # ttk.Button(nav_frame, text="Next ▶", command=self._next_sdb).pack(
-        #     side="right", expand=True, fill="x", padx=(4, 0)
-        # )
-
-        # Keep the workflow actions outside the scrolling queue so they remain
-        # reachable at the minimum supported window height.  The sidebar itself
-        # continues to consume the expandable space above this fixed footer.
-        self.step_actions_footer = ttk.Frame(
-            self.sidebar_shell,
-            style="AIDaS.Sidebar.TFrame",
-        )
-        self.step_actions_footer.pack(
-            side="bottom",
-            fill="x",
-            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
-            before=self.sidebar,
-        )
-        ttk.Separator(self.step_actions_footer, orient="horizontal").pack(
-            fill="x",
-            pady=(LAYOUT.space_xs, 6),
-        )
-        self.step_actions_frame = ttk.Frame(
-            self.step_actions_footer,
-            style="AIDaS.Sidebar.TFrame",
-        )
-        self.step_actions_frame.pack(fill="x", padx=2)
+        self.step_actions_footer = self.add_sidebar_footer()
         action_icon_size = 16
         self.batch_segment_cropped_btn_icon = load_ctk_image(
             self, "flat-color-icons--right.png", size=20
         )
         self.batch_segment_cropped_btn = AppButton(
-            self.step_actions_frame,
+            self.step_actions_footer,
             text="Go to Step 2",
             variant="success",
             command=self._send_cropped_folders_to_step2,
@@ -501,18 +469,15 @@ class Step1Frame(SidebarStepFrame):
             image=self.batch_segment_cropped_btn_icon,
             compound="left",
         )
-        # CTk scales this margin with the canvas status bar on high-DPI displays.
-        self.batch_segment_cropped_btn.pack(fill="x", pady=(LAYOUT.space_xs, LAYOUT.space_sm))
+        self.pack_footer_action(self.batch_segment_cropped_btn)
         HoverToolTip(
             self.batch_segment_cropped_btn,
-            "Continue to Step 2 after every image has been cropped and saved",
+            "Finish cropping all images marked Uncropped. Step 2 includes only cropped images.",
         )
 
         self.refresh_sdb_list()
 
-        # ── ROI controls below the image canvas ──
         # Keep shared crop state for canvas selection and processed previews.
-        # Manual ROI / View panel widgets and bindings are commented out.
         self.view_mode_var = tk.StringVar(value="source")
         self.roi_x_var = tk.StringVar(value="0")
         self.roi_y_var = tk.StringVar(value="0")
@@ -520,85 +485,8 @@ class Step1Frame(SidebarStepFrame):
         self.roi_h_var = tk.StringVar(value="100")
         self.target_w_var = tk.StringVar(value=str(100 * CROP_SCALE_X))
         self.target_h_var = tk.StringVar(value=str(100 * CROP_SCALE_Y))
-        # self.roi_x_var.trace_add("write", self._on_roi_entry_changed)
-        # self.roi_y_var.trace_add("write", self._on_roi_entry_changed)
-        # self.roi_w_var.trace_add("write", self._on_roi_entry_changed)
-        # self.roi_h_var.trace_add("write", self._on_roi_entry_changed)
-        # self.target_w_var.trace_add("write", self._on_target_size_entry_changed)
-        # self.target_h_var.trace_add("write", self._on_target_size_entry_changed)
 
-        # roi_toolbar = self.canvas_roi_toolbar
-        # roi_fields = (
-        #     ("X (Left)", self.roi_x_var, 1, 0, 10000),
-        #     ("Y (Top)", self.roi_y_var, 1, 0, 10000),
-        #     ("Width", self.roi_w_var, 1, 1, 30000),
-        #     ("Height", self.roi_h_var, 1, 1, 30000),
-        # )
-        # roi_steppers = []
-        # for index, (label, var, step, minimum, maximum) in enumerate(roi_fields):
-        #     field = ttk.Frame(roi_toolbar, style="AIDaS.ContentHeader.TFrame")
-        #     field.pack(side="left", padx=(0, 12))
-        #     ttk.Label(
-        #         field,
-        #         text=label,
-        #         style="AIDaS.ContentHeader.TLabel",
-        #     ).pack(anchor="w", pady=(0, 2))
-        #     stepper = self._numeric_stepper(
-        #         field,
-        #         var,
-        #         width=5,
-        #         step=step,
-        #         minimum=minimum,
-        #         maximum=maximum,
-        #         validatecommand=numeric_vcmd,
-        #         bg_color=COLOR_PAIRS["surface_subtle"],
-        #     )
-        #     stepper.pack(fill="x")
-        #     roi_steppers.append(stepper)
-
-        # self.roi_entries = roi_steppers
-        # self.target_size_entries = []
-
-        # ttk.Separator(roi_toolbar, orient="vertical").pack(
-        #     side="left", fill="y", padx=(0, 12), pady=2
-        # )
-        # view_group = ttk.Frame(
-        #     roi_toolbar,
-        #     style="AIDaS.ContentHeader.TFrame",
-        # )
-        # view_group.pack(side="left")
-        # ttk.Label(
-        #     view_group,
-        #     text="View",
-        #     style="AIDaS.ContentHeader.TLabel",
-        # ).pack(anchor="w", pady=(0, 2))
-        # view_choices = ttk.Frame(
-        #     view_group,
-        #     style="AIDaS.ContentHeader.TFrame",
-        # )
-        # view_choices.pack(anchor="w")
-        # self.view_mode_var = tk.StringVar(value="source")
-        # self.source_view_radio = ttk.Radiobutton(
-        #     view_choices,
-        #     style="AIDaS.ContentHeader.TRadiobutton",
-        #     text="Source",
-        #     value="source",
-        #     variable=self.view_mode_var,
-        #     command=self._on_view_mode_changed,
-        # )
-        # self.source_view_radio.pack(side="left", padx=(0, 8))
-        # self.target_view_radio = ttk.Radiobutton(
-        #     view_choices,
-        #     style="AIDaS.ContentHeader.TRadiobutton",
-        #     text="Target",
-        #     value="target",
-        #     variable=self.view_mode_var,
-        #     command=self._on_view_mode_changed,
-        #     state="disabled",
-        # )
-        # self.target_view_radio.pack(side="left")
-
-        # Top canvas toolbar: ROI presets and processing actions.
+        # Canvas toolbar for crop presets and processing actions.
         toolbar = self.canvas_toolbar
         toolbar.columnconfigure(0, weight=1, uniform="toolbar_sides")
         toolbar.columnconfigure(2, weight=1, uniform="toolbar_sides")
@@ -703,18 +591,44 @@ class Step1Frame(SidebarStepFrame):
         )
         self._update_processing_controls()
 
-        # # ── View ──
-        # view_section = self.add_sidebar_section("View", padding=3, pady=(2, 6))
-        # view = view_section.body
-
-        # zf = ttk.Frame(view)
-        # zf.pack(fill="x")
-        # ttk.Button(zf, text="−", width=3, command=self._zoom_out).pack(side="left")
-        # self.zoom_lbl = ttk.Label(zf, text="100 %", anchor="center")
-        # self.zoom_lbl.pack(side="left", expand=True)
-        # ttk.Button(zf, text="+", width=3, command=self._zoom_in).pack(side="right")
-        # ttk.Button(view, text="Fit to Window",
-        #            command=self._fit_zoom).pack(fill="x", pady=2)
+    def _build_sdb_status_legend(self, parent):
+        self.sdb_status_legend = ttk.Frame(parent)
+        self.sdb_status_legend.pack(fill="x")
+        statuses = (
+            (
+                "Cropped", "success",
+                "This image is cropped and ready for Step 2. "
+                "Finish any remaining crops, then click Go to Step 2.",
+            ),
+            (
+                "Needs attention", "warning",
+                "This file contains multiple OCT scans. "
+                "Choose a scan and click Continue. Adjust the crop box, then click Crop & Scale.",
+            ),
+            (
+                "Invalid", "danger",
+                "This file is unreadable or contains a shifted OCT scan. "
+                "If Continue is available, crop an unshifted scan. Otherwise, replace the file "
+                "or let Step 2 skip it automatically.",
+            ),
+            (
+                "Uncropped", "uncropped",
+                "This image needs cropping. Double-click the filename, "
+                "adjust the crop box, then click Crop & Scale.",
+            ),
+        )
+        for label, status, hint in statuses:
+            item = ttk.Frame(self.sdb_status_legend)
+            item.pack(side="left", expand=True)
+            icon = ttk.Label(item, image=self.sdb_listbox.status_icon(status), style="AIDaS.SdbLegend.TLabel")
+            icon.pack(side="left", padx=(0, LAYOUT.space_xs))
+            caption = ttk.Label(item, text=label, style="AIDaS.SdbLegend.TLabel", font=("Segoe UI", 8))
+            caption.pack(side="left")
+            # Keep a single popup anchored to the whole entry as the pointer crosses it.
+            background, text_color = SDB_STATUS_COLORS[status]
+            tip = HoverToolTip(item, hint, background=background, text_color=text_color)
+            icon.bind("<Enter>", tip._schedule_show, add="+")
+            caption.bind("<Enter>", tip._schedule_show, add="+")
 
     @staticmethod
     def _numeric_stepper(
@@ -803,7 +717,6 @@ class Step1Frame(SidebarStepFrame):
         owners = self.__dict__.setdefault("_light_output_sources", {})
         previews = self.__dict__.setdefault("_saved_crop_previews", {})
         records = self.__dict__.setdefault("_preview_records", {})
-        stack = np.stack([img, img], axis=0)  # shape (2, H, W)
         try:
             # A sibling restored from disk must keep its own pixels when this
             # folder's shared Light pair is replaced by the next crop.
@@ -811,11 +724,11 @@ class Step1Frame(SidebarStepFrame):
             if previous and not previous.matches(source_file):
                 sibling = self._path_key(os.path.join(outdir, previous.source))
                 if sibling not in previews and verified_crop(outdir) == previous:
-                    previews[sibling] = read_analyze(os.path.join(outdir, "light"))[0].copy()
+                    previews[sibling] = self._read_saved_plane(outdir).copy()
                     records[sibling] = previous
                     self._cropped_sdb_files.add(sibling)
             with tempfile.TemporaryDirectory(dir=outdir, prefix=".aidas-") as staged:
-                write_analyze(os.path.join(staged, "light"), stack)
+                _write_light_pair(staged, img)
                 record = stage_crop_record(staged, source_file, self._source_digest)
                 # Publish the metadata last. A partial write cannot certify a
                 # mismatched pair, even if the process stops between replaces.
@@ -836,7 +749,7 @@ class Step1Frame(SidebarStepFrame):
         records[key] = record
         self._cropped_sdb_files.add(key)
         self._saved_output_directories.add(directory)
-        self._show_read_only_warning(None)
+        self._hide_sdb_warning()
 
         if source_file and self._path_key(source_file) in self.__dict__.get("_rejected_sdbs", ()):
             self._render_sdb_directories()
@@ -878,40 +791,14 @@ class Step1Frame(SidebarStepFrame):
 
     def _build_sdb_preview_prompt(self):
         canvas = self.image_canvas
-        prompt = self.sdb_preview_prompt = ctk.CTkFrame(
-            canvas, fg_color=COLOR_PAIRS["surface_elevated"],
-            bg_color=canvas.canvas.cget("background"), corner_radius=SHAPES.corner_radius_md,
-            border_width=1, border_color=COLOR_PAIRS["danger"],
+        prompt = self.sdb_preview_prompt = PromptLayout(canvas, bg_color=canvas.canvas.cget("background"))
+        self.sdb_preview_prompt_title = prompt.title
+        self.sdb_preview_prompt_details = prompt.header.message
+        self.sdb_preview_prompt_message = prompt.message
+        self.sdb_preview_scan_row = prompt.options
+        ctk.CTkLabel(self.sdb_preview_scan_row, text="Scan to analyze").pack(
+            side="left", padx=(LAYOUT.space_xs, LAYOUT.space_sm), pady=(LAYOUT.space_sm, 0),
         )
-        icon = ctk.CTkLabel(
-            prompt, text="\u26a0", text_color=COLOR_PAIRS["danger"],
-            fg_color=COLOR_PAIRS["danger_soft"], corner_radius=SHAPES.corner_radius_md,
-            width=46, height=46, font=ctk.CTkFont(family=TYPOGRAPHY.family, size=28),
-        )
-        icon.grid(row=0, column=0, rowspan=3, sticky="nw",
-                  padx=(LAYOUT.space_lg, LAYOUT.space_md), pady=(LAYOUT.space_lg, 0))
-        self.sdb_preview_prompt_title = ctk.CTkLabel(
-            prompt, text="", text_color=COLOR_PAIRS["danger"],
-            height=24, font=ctk.CTkFont(family=TYPOGRAPHY.family, size=16, weight=TYPOGRAPHY.bold_weight),
-        )
-        self.sdb_preview_prompt_title.grid(
-            row=0, column=1, sticky="w", padx=(0, LAYOUT.space_lg), pady=(LAYOUT.space_lg, 0),
-        )
-        self.sdb_preview_prompt_details = ctk.CTkLabel(
-            prompt, text="", height=22, wraplength=292, justify="left", anchor="w",
-            text_color=COLOR_PAIRS["muted_text"],
-            font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size),
-        )
-        self.sdb_preview_prompt_details.grid(row=1, column=1, sticky="ew", padx=(0, LAYOUT.space_lg))
-        self.sdb_preview_prompt_message = ctk.CTkLabel(
-            prompt, text="", wraplength=292, justify="left", anchor="w", text_color=COLOR_PAIRS["text"],
-            font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size),
-        )
-        self.sdb_preview_prompt_message.grid(row=2, column=1, sticky="ew", padx=(0, LAYOUT.space_lg),
-                                            pady=(LAYOUT.space_sm, 0))
-        self.sdb_preview_scan_row = ctk.CTkFrame(prompt, fg_color="transparent")
-        self.sdb_preview_scan_row.grid(row=3, column=1, sticky="w", pady=(0, LAYOUT.space_sm))
-        ctk.CTkLabel(self.sdb_preview_scan_row, text="Scan to analyze").pack(side="left", padx=(0, LAYOUT.space_sm))
         self.sdb_preview_scan_var = tk.StringVar(master=self, value="1")
         self.sdb_preview_scan_picker = AppOptionMenu(
             self.sdb_preview_scan_row, variable=self.sdb_preview_scan_var, values=["1"],
@@ -920,29 +807,25 @@ class Step1Frame(SidebarStepFrame):
             font=(TYPOGRAPHY.family, TYPOGRAPHY.body_size), dropdown_font=(TYPOGRAPHY.family, TYPOGRAPHY.body_size),
             dynamic_resizing=False, keyboard_navigation=True,
         )
-        self.sdb_preview_scan_picker.pack(side="left")
-        divider = ctk.CTkFrame(prompt, height=1, corner_radius=0, fg_color=COLOR_PAIRS["border"])
-        divider.grid(row=4, column=0, columnspan=2, sticky="ew", padx=LAYOUT.space_lg,
-                     pady=(LAYOUT.space_md, 0))
-        actions = ctk.CTkFrame(prompt, fg_color="transparent", corner_radius=0)
-        actions.grid(row=5, column=0, columnspan=2, sticky="e", padx=LAYOUT.space_lg, pady=LAYOUT.space_md)
+        self.sdb_preview_scan_picker.pack(side="left", pady=(LAYOUT.space_sm, 0))
         self.sdb_preview_continue_btn = AppButton(
-            actions, text="Continue", variant="success", width=82, command=self._continue_sdb_preview,
+            prompt.actions, text="Continue", variant="success", width=1, command=self._continue_sdb_preview,
         )
         self.sdb_preview_open_btn = AppButton(
-            actions, text="Open Read-Only", variant="primary", width=116,
+            prompt.actions, text="Open Read-Only", variant="primary", width=1,
             command=lambda: self._resolve_sdb_preview(True),
         )
-        self.sdb_preview_open_btn.pack(side="left", padx=(0, LAYOUT.space_sm))
+        self.sdb_preview_open_btn.pack(side="left", fill="x", expand=True, padx=(0, LAYOUT.space_sm))
         self.sdb_preview_cancel_btn = AppButton(
-            actions, text="Cancel", variant="secondary", width=88,
+            prompt.actions, text="Cancel", variant="secondary", width=1,
             command=lambda: self._resolve_sdb_preview(False),
         )
-        self.sdb_preview_cancel_btn.pack(side="left")
+        self.sdb_preview_cancel_btn.pack(side="left", fill="x", expand=True)
 
     def _build_sdb_crop_picker(self):
+        # Anchor to the image viewport so the scrollbars stay outside the overlay.
         panel = self.sdb_crop_picker_panel = ctk.CTkFrame(
-            self.image_canvas, fg_color=COLOR_PAIRS["surface_elevated"],
+            self.image_canvas.canvas, fg_color=COLOR_PAIRS["surface_elevated"],
             bg_color=self.image_canvas.canvas.cget("background"), border_width=1,
             border_color=COLOR_PAIRS["border"], corner_radius=SHAPES.corner_radius_md,
         )
@@ -1081,6 +964,16 @@ class Step1Frame(SidebarStepFrame):
                 pass
         return None
 
+    def _legacy_scan_record(self, path, digest):
+        """Only offer a saved multi-scan crop for the frame that matched it."""
+        directory = os.path.dirname(os.path.abspath(path))
+        if not self._revalidate_saved_crop_directory(directory):
+            return None
+        record = self._crop_record_for_path(directory, path)
+        if isinstance(record, LegacyCropRecord) and record.source_sha256 == digest:
+            return record
+        return None
+
     def _prompt_sdb_preview(self, path, info, shift=None):
         """Show the ordered raw image beneath the decision without replacing the active source."""
         try:
@@ -1088,9 +981,12 @@ class Step1Frame(SidebarStepFrame):
             digest = file_sha256(path)
             view = read_sdb_view(path, info)
             shifted_scans = self._read_sdb_scan_shifts(path, info) if info.frame_count > 1 else []
+            legacy = self._legacy_scan_record(path, digest) if info.frame_count > 1 else None
             if self._sdb_source_stamp(path) != stamp:
                 raise ValueError("The SDB changed while opening the preview. Reopen the file.")
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            if cloud_read_error(exc):
+                return self._require_local_sdb(path)
             self._mark_rejected_sdb(path)
             messagebox.showerror("Error reading preview", str(exc))
             return False
@@ -1107,7 +1003,7 @@ class Step1Frame(SidebarStepFrame):
             (canvas.canvas.xview()[0], canvas.canvas.yview()[0]),
         )
         self._dismiss_crop_notification()
-        self._show_read_only_warning(None)
+        self._hide_sdb_warning()
         canvas.enable_roi(False)
         canvas.set_image(view.pixels)
         self._set_sdb_parameters_enabled(False)
@@ -1118,8 +1014,10 @@ class Step1Frame(SidebarStepFrame):
 
         prompt = self.__dict__.get("sdb_preview_prompt")
         if prompt is not None:
+            prompt.header.set_severity(problem.severity)
             can_continue = not shift and info.frame_count > 1 and len(shifted_scans) < info.frame_count
-            title = "Multiple OCT scans detected"
+            title = ("Multiple OCT scans detected" if problem is _SdbProblem.MULTIPLE
+                     else "Horizontal OCT shift detected")
             message = f"This SDB contains {info.frame_count} OCT scans."
             if shifted_scans:
                 if len(shifted_scans) == 1:
@@ -1127,29 +1025,32 @@ class Step1Frame(SidebarStepFrame):
                     message += f" In scan {scan_number}, the {self._sdb_shift_description(direction)}."
                 else:
                     message += f" A horizontal shift was detected in {len(shifted_scans)} of those scans."
-            if can_continue:
-                message += " Continue keeps all scans visible. Choose a scan on the canvas or draw a crop box on it."
+            if can_continue and legacy:
+                message += (f" The saved crop matches scan {legacy.scan_index + 1}."
+                            " Continue to use it, or select another scan to crop.")
+            elif can_continue:
+                message += " Choose a scan and click Continue. All scans stay visible."
             else:
                 message += " Open Read-Only to inspect all scans."
             picker = self.__dict__.get("sdb_preview_scan_picker")
             if picker is not None:
                 if not can_continue:
-                    self.sdb_preview_scan_row.grid_remove()
+                    self.sdb_preview_scan_row.grid_forget()
                     self.sdb_preview_continue_btn.pack_forget()
                 else:
                     picker.configure(values=[str(number) for number in range(1, info.frame_count + 1)])
                     shifted_numbers = {number for number, _ in shifted_scans}
-                    selected = (self._accepted_sdb_scan(path) or 0) + 1
+                    selected = (legacy.scan_index if legacy else self._accepted_sdb_scan(path) or 0) + 1
                     if selected in shifted_numbers:
                         selected = next(number for number in range(1, info.frame_count + 1)
                                         if number not in shifted_numbers)
                     self.sdb_preview_scan_var.set(str(selected))
-                    self.sdb_preview_scan_row.grid()
+                    prompt.show_options()
                     self.sdb_preview_continue_btn.pack(
-                        side="left", before=self.sdb_preview_open_btn, padx=(0, LAYOUT.space_sm),
+                        side="left", fill="x", expand=True, before=self.sdb_preview_open_btn,
+                        padx=(0, LAYOUT.space_sm),
                     )
             if shift:
-                title = "Horizontal OCT shift detected"
                 message = f"{self._sdb_shift_description(shift)} in this SDB. Open Read-Only to inspect the scan."
             title_label = self.__dict__.get("sdb_preview_prompt_title")
             if title_label is not None:
@@ -1160,8 +1061,8 @@ class Step1Frame(SidebarStepFrame):
             if os.path.dirname(os.path.abspath(path)) in self.__dict__.get("_sdb_directory_files", {}):
                 if not can_continue:
                     message += " Step 2 skips this file automatically."
-                else:
-                    message += " Step 2 includes this file only after you save a crop from the selected scan."
+                elif not legacy:
+                    message += " Save a crop to include this file in Step 2."
             if self.processed_image is not None and not self._processed_image_saved:
                 message += "\n\nOpening this file will discard your unsaved crop."
             self.sdb_preview_prompt_message.configure(text=message)
@@ -1197,6 +1098,17 @@ class Step1Frame(SidebarStepFrame):
                     "Choose a different scan to crop, or open the full file read-only."
                 ))
                 return False
+            legacy = self._legacy_scan_record(path, preview.source_digest)
+            if legacy and legacy.scan_index == index:
+                saved = self._saved_crop_previews.get(key)
+                if saved is None:
+                    saved = self._read_saved_plane(os.path.dirname(os.path.abspath(path)))
+                self._resolve_sdb_preview(False)
+                self.__dict__.setdefault("_accepted_sdb_scans", {})[key] = (preview.source_stamp, index)
+                self._cropped_sdb_files.add(key)
+                self._load_saved_crop(saved, path)
+                self._render_sdb_directories()
+                return True
             contours = self._sdb_crop_contours(path, info)
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
             self.sdb_preview_prompt_message.configure(text=str(exc))
@@ -1258,37 +1170,38 @@ class Step1Frame(SidebarStepFrame):
             canvas._render_visible_image()
         self._set_sdb_parameters_enabled(editable and self.__dict__.get("_sdb_image_info") is None)
         self._set_roi_controls_enabled(roi_enabled)
-        self._update_read_only_warning()
+        self._update_sdb_warning()
         self._update_processing_controls()
         self._update_import_settings_summary()
         self._update_image_status()
         return False
 
-    def _update_read_only_warning(self):
+    def _update_sdb_warning(self):
+        warning = self.__dict__.get("sdb_warning")
+        if warning is None:
+            return
         count = self.__dict__.get("_read_only_scan_count", 0)
-        message = None
         if count:
             shift = self.__dict__.get("_read_only_shift")
             reason = self._sdb_shift_description(shift) if shift else f"{count} OCT scans"
-            problem = self.__dict__.get("_rejected_sdbs", {}).get(self._path_key(self.current_file))
+            problem = _SdbProblem.SHIFTED if shift else self._rejected_sdbs.get(
+                self._path_key(self.current_file), _SdbProblem.MULTIPLE,
+            )
             if problem is _SdbProblem.MULTIPLE_SHIFTED:
                 reason += " · Horizontal shift detected"
             width = self.image_canvas.get_image().shape[1]
-            message = f"\u26a0  Read-only preview · {reason} · W: {width:,} px"
+            warning.show("Read-only preview", f"{reason} · W: {width:,} px", severity=problem.severity)
         elif self.__dict__.get("_crop_mismatch") and self.processed_image is None:
-            message = ("\u26a0  Saved Crop Mismatch\n"
-                       "The previous crop could not be verified for this SDB.\nUse Crop & Scale to replace it.")
-        self._show_read_only_warning(message)
-
-    def _show_read_only_warning(self, message):
-        warning = self.__dict__.get("read_only_warning")
-        if warning is None:
-            return
-        if message:
-            warning.configure(text=message)
-            warning.place(relx=0.5, y=LAYOUT.space_sm, anchor="n")
-            warning.lift()
+            warning.show(
+                "Saved crop not verified for this SDB",
+                "Check the crop box, then click Crop & Scale to replace the saved crop.",
+            )
         else:
+            self._hide_sdb_warning()
+
+    def _hide_sdb_warning(self):
+        warning = self.__dict__.get("sdb_warning")
+        if warning is not None:
             warning.place_forget()
 
     def _dismiss_crop_notification(self):
@@ -1347,7 +1260,7 @@ class Step1Frame(SidebarStepFrame):
             return
         stale_current = self._revalidate_saved_crop_directories()
         if stale_current:
-            self._open_raw(path=stale_current, show_saved=False)
+            self._reopen_changed_crop(stale_current)
         self._render_sdb_directories()
         self._update_batch_handoff_button_state()
 
@@ -1414,6 +1327,9 @@ class Step1Frame(SidebarStepFrame):
         """
         if self.__dict__.get("_bright_pixel_notice_pending", False):
             return False
+        if is_cloud_path(directory):
+            SourceErrorPrompt(self.image_canvas, directory, browse=self._browse_sdb_dir, cloud=True, folder=True)
+            return False
         self.sdb_dir_var.set(directory)
         draft = self.__dict__.get("sdb_dir_edit_var")
         if draft is not None:
@@ -1434,7 +1350,8 @@ class Step1Frame(SidebarStepFrame):
             self.sdb_dir_entry.focus_set()
             self.sdb_dir_entry.select_range(0, "end")
             return False
-        self.set_sdb_directory(str(directory))
+        if not self.set_sdb_directory(str(directory)):
+            return False
         self.refresh_sdb_list(preview_first=True)
         return True
 
@@ -1952,7 +1869,7 @@ class Step1Frame(SidebarStepFrame):
         self._source_digest = source_digest
         directory = os.path.dirname(os.path.abspath(path))
         self._crop_mismatch = (
-            editable and not crop_scan_only and not self._sdb_image_is_saved(directory, path)
+            editable and not self._sdb_image_is_saved(directory, path)
             and os.path.isfile(os.path.join(directory, "light.img"))
         )
         if editable:
@@ -1968,7 +1885,7 @@ class Step1Frame(SidebarStepFrame):
             self._set_initial_roi()
         else:
             self._set_crop_region_summary(None)
-        self._update_read_only_warning()
+        self._update_sdb_warning()
         self._update_zoom_label()
         self._update_processing_controls()
         self._set_sdb_parameters_enabled(editable and crop_oct_layout is None)
@@ -1991,6 +1908,10 @@ class Step1Frame(SidebarStepFrame):
             return np.array(cached, copy=True)
         if not self._light_output_sources[self._path_key(directory)].matches(path):
             return None
+        return self._read_saved_plane(directory)
+
+    @staticmethod
+    def _read_saved_plane(directory):
         image = read_analyze(os.path.join(directory, "light"))
         if image.ndim == 3:
             image = image[0]
@@ -2003,14 +1924,22 @@ class Step1Frame(SidebarStepFrame):
         if self.__dict__.get("_bright_pixel_notice_pending", False):
             return False
         original = np.array(image, copy=True)
-        prepared = self._offer_bright_pixel_removal(original, context="saved crop")
+        record = self._crop_record_for_path(os.path.dirname(os.path.abspath(path)), path)
+        if isinstance(record, LegacyCropRecord):
+            # Automatic correction would rewrite a historical crop on open and
+            # destroy the exact match that established its provenance.
+            count = detect_bright_pixels_in_bands(original).count
+            self._set_bright_pixel_status(f"Verified saved crop. Kept {count:,} bright pixels unchanged.")
+            prepared = original
+        else:
+            prepared = self._offer_bright_pixel_removal(original, context="saved crop")
         if prepared is None:
             return False
         self._read_only_scan_count = 0
         self._read_only_shift = None
-        self._show_read_only_warning(None)
+        self._crop_mismatch = False
+        self._hide_sdb_warning()
         corrected = prepared is not original
-        record = self._crop_record_for_path(os.path.dirname(os.path.abspath(path)), path)
         self._source_digest = record.source_sha256 if record else None
         self.raw_image = None
         self._source_raw_image = None
@@ -2055,6 +1984,24 @@ class Step1Frame(SidebarStepFrame):
             return self._save_processed_image()
         return True
 
+    def _choose_sdb_file(self):
+        return filedialog.askopenfilename(
+            parent=self, title="Select SDB raw OCT file",
+            initialdir=self.sdb_dir_var.get() or None,
+            filetypes=[("SDB raw", "*.sdb"), ("All files", "*.*")],
+        )
+
+    def _require_local_sdb(self, path):
+        def choose_copy():
+            # The replacement can be in a different folder. Load its queue too.
+            selected = self._choose_sdb_file()
+            if selected:
+                self.open_sdb_from_pre_analysis(selected, show_saved=True)
+
+        self._mark_rejected_sdb(path, _SdbProblem.CLOUD)
+        SourceErrorPrompt(self.image_canvas, path, browse=choose_copy, cloud=True)
+        return False
+
     def _open_raw(self, path=None, *, show_saved=True):
         """Open a `.sdb` raw file and display it.
 
@@ -2066,11 +2013,7 @@ class Step1Frame(SidebarStepFrame):
                 or self.__dict__.get("_sdb_preview")):
             return False
         if path is None:
-            path = filedialog.askopenfilename(
-                title="Select SDB raw OCT file",
-                initialdir=self.sdb_dir_var.get() or None,
-                filetypes=[("SDB raw", "*.sdb"), ("All files", "*.*")],
-            )
+            path = self._choose_sdb_file()
         if not path:
             return
         ext = os.path.splitext(path)[1].lower()
@@ -2082,11 +2025,15 @@ class Step1Frame(SidebarStepFrame):
             )
             return
 
+        if is_cloud_path(path):
+            return self._require_local_sdb(path)
         shift = None
         try:
             info = detect_sdb_image(path)
             shift = self._read_sdb_shift(path, info)
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            if cloud_read_error(exc):
+                return self._require_local_sdb(path)
             self._mark_rejected_sdb(path)
             messagebox.showerror("Error reading file", str(exc))
             return False
@@ -2114,6 +2061,8 @@ class Step1Frame(SidebarStepFrame):
             digest = file_sha256(path)
             img, params, layout, selection = self._read_sdb_source(path, info)
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            if cloud_read_error(exc):
+                return self._require_local_sdb(path)
             self._mark_rejected_sdb(path)
             messagebox.showerror("Error reading file", str(exc))
             return False
@@ -2129,13 +2078,19 @@ class Step1Frame(SidebarStepFrame):
             self._render_sdb_directories()
         return True
 
-    def open_converted_sdb(self, path):
-        """Open the selected new file even if the folder contains earlier exports."""
-        if self._sdb_preview or self._bright_pixel_notice_pending:
+    def open_sdb_from_pre_analysis(self, path, *, show_saved):
+        """Open the requested SDB before populating the rest of its folder."""
+        if self._bright_pixel_notice_pending:
             return
+        if self._sdb_preview:
+            # Restore the underlying work so the normal discard checks run
+            # against it before opening a newly requested file.
+            self._resolve_sdb_preview(False)
         path = os.path.abspath(path)
-        if self._open_raw(path=path, show_saved=False) or self._sdb_preview:
-            if self.set_sdb_directory(os.path.dirname(path)):
+        if self._open_raw(path=path, show_saved=show_saved) or self._sdb_preview:
+            directory = os.path.dirname(path)
+            if self.set_sdb_directory(directory):
+                self._active_sdb_directory = directory
                 self.refresh_sdb_list()
 
     def _browse_sdb_dir(self):
@@ -2150,9 +2105,8 @@ class Step1Frame(SidebarStepFrame):
 
     def _reset_sdb_dir_to_default(self):
         """Reset SDB directory to default (Desktop) and refresh list."""
-        target_dir = SDB_DEFAULT_DIR
-        self.set_sdb_directory(target_dir)
-        self.refresh_sdb_list(preview_first=True)
+        if self.set_sdb_directory(SDB_DEFAULT_DIR):
+            self.refresh_sdb_list(preview_first=True)
 
     def refresh_sdb_list(self, preview_first=False):
         """Scan off the Tk thread so the sidebar remains usable."""
@@ -2198,29 +2152,42 @@ class Step1Frame(SidebarStepFrame):
     def _scan_sdb_directory(root, cancelled):
         if cancelled.is_set() or not os.path.isdir(root):
             return {}, {}, [], {}
-        directory_files, errors = find_sdb_directories(root, cancel_event=cancelled)
+        crop_candidates = set()
+
+        def check_crop_files(folder, filenames):
+            # Use the directory listing to skip uncropped folders without probing missing files.
+            if SAVED_OUTPUT_FILENAMES.issubset(map(str.lower, filenames)):
+                crop_candidates.add(folder)
+
+        directory_files, errors = find_sdb_directories(
+            root, cancel_event=cancelled, on_match=check_crop_files,
+        )
         files = {}
         saved = {}
         flagged = {}
-        for directory, paths in directory_files.items():
+        for folder, paths in directory_files.items():
             if cancelled.is_set():
                 break
-            directory = os.path.abspath(str(directory))
+            directory = os.path.abspath(str(folder))
             files[directory] = [os.path.abspath(str(path)) for path in paths]
-            record = verified_crop(directory)
-            if record is not None:
-                saved[Step1Frame._path_key(directory)] = record
+            if folder in crop_candidates:
+                record = verified_crop(directory)
+                if record is not None:
+                    saved[Step1Frame._path_key(directory)] = record
             for path in files[directory]:
                 if cancelled.is_set():
                     break
                 key = Step1Frame._path_key(path)
+                if is_cloud_path(path):
+                    flagged[key] = _SdbProblem.CLOUD
+                    continue
                 try:
                     info = detect_sdb_image(path, read_companion=False)
                     problem = Step1Frame._read_sdb_problem(path, info, cancelled)
                     if problem is not None:
                         flagged[key] = problem
-                except (OSError, ValueError, RuntimeError, MemoryError):
-                    flagged[key] = _SdbProblem.UNREADABLE
+                except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+                    flagged[key] = _SdbProblem.CLOUD if cloud_read_error(exc) else _SdbProblem.UNREADABLE
         return files, saved, errors, flagged
 
     def _cancel_sdb_scan(self):
@@ -2292,7 +2259,7 @@ class Step1Frame(SidebarStepFrame):
 
         self._render_sdb_directories()
         if stale_current and self._path_key(stale_current) not in rejected:
-            self._open_raw(path=stale_current, show_saved=False)
+            self._reopen_changed_crop(stale_current)
         if preview_first and not self.__dict__.get("_bright_pixel_notice_pending", False):
             # Folder discovery flags problems silently. Open their warning only
             # when the user deliberately chooses that row.
@@ -2303,9 +2270,7 @@ class Step1Frame(SidebarStepFrame):
                     index = next((i for i, path in enumerate(paths) if self._path_key(path) not in rejected), None)
                     if index is None:
                         return
-                    self.sdb_listbox.selection_clear(0, "end")
-                    self.sdb_listbox.selection_set(index)
-                    self.sdb_listbox.see(index)
+                    self.sdb_listbox.select_index(index)
             self._preview_selected_sdb()
 
     def _render_sdb_directories(self):
@@ -2405,32 +2370,21 @@ class Step1Frame(SidebarStepFrame):
 
     def _populate_sdb_files(self, directory, select_first=False):
         """Populate the image list for one selected directory."""
-        self.sdb_listbox.delete(0, "end")
         self._sdb_files = list(self._sdb_directory_files.get(directory, []))
         rejected = self.__dict__.get("_rejected_sdbs", {})
-        labels = []
+        rows = []
         for path in self._sdb_files:
-            key = self._path_key(path)
-            label = os.path.basename(path)
-            if key in rejected:
-                label += f" ({rejected[key].value})"
-            labels.append(label)
-        if labels:
-            self.sdb_listbox.insert("end", *labels)
-        for index, path in enumerate(self._sdb_files):
             problem = rejected.get(self._path_key(path))
+            label = os.path.basename(path)
             if problem is not None:
-                self._style_problem_row(self.sdb_listbox, index, problem)
-            elif self._sdb_image_is_saved(directory, path):
-                self._style_completed_row(self.sdb_listbox, index)
+                label += f" ({problem.value})"
+            rows.append((label, self._sdb_image_status(directory, path, problem)))
+        self.sdb_listbox.replace_rows(rows)
         if self._sdb_files and (select_first or self.current_file not in self._sdb_files):
             index = next((i for i, path in enumerate(self._sdb_files) if self._sdb_is_in_batch(path)), 0)
-            self.sdb_listbox.selection_set(index)
-            self.sdb_listbox.see(index)
+            self.sdb_listbox.select_index(index)
         elif self.current_file in self._sdb_files:
-            index = self._sdb_files.index(self.current_file)
-            self.sdb_listbox.selection_set(index)
-            self.sdb_listbox.see(index)
+            self.sdb_listbox.select_index(self._sdb_files.index(self.current_file))
         self._update_sdb_image_count_summary()
         self._update_queue_controls()
 
@@ -2444,9 +2398,7 @@ class Step1Frame(SidebarStepFrame):
         key = self._path_key(path)
         for index, source in enumerate(self.__dict__.get("_sdb_files", ())):
             if self._path_key(source) == key:
-                self.sdb_listbox.selection_clear(0, "end")
-                self.sdb_listbox.selection_set(index)
-                self.sdb_listbox.see(index)
+                self.sdb_listbox.select_index(index)
                 break
 
     def _update_sdb_folder_count_summary(self):
@@ -2498,7 +2450,7 @@ class Step1Frame(SidebarStepFrame):
         )
 
     def _sdb_queue_items(self):
-        """Return every discovered image in the work queue's display order."""
+        """Yield every discovered image in display order, including hidden folders."""
         directory_files = getattr(self, "_sdb_directory_files", {})
         directories = list(getattr(self, "_sdb_directories", ()))
         known = {self._path_key(directory) for directory in directories}
@@ -2507,23 +2459,26 @@ class Step1Frame(SidebarStepFrame):
             for directory in directory_files
             if self._path_key(directory) not in known
         )
-        return [
-            (directory, index, path)
-            for directory in directories
-            for index, path in enumerate(directory_files.get(directory, ()))
-        ]
+        for directory in directories:
+            for index, path in enumerate(directory_files.get(directory, ())):
+                yield directory, index, path
 
-    def _sdb_is_in_batch(self, path):
+    def _sdb_is_in_batch(self, path, *, key=None):
         """Skip flagged files unless a supported scan was chosen and saved."""
-        key = self._path_key(path)
-        return key not in self.__dict__.get("_rejected_sdbs", ()) or (
+        if key is None:
+            key = self._path_key(path)
+        rejected = self.__dict__.get("_rejected_sdbs", {})
+        if rejected.get(key) is _SdbProblem.CLOUD:
+            return False
+        return key not in rejected or (
             key in self.__dict__.get("_cropped_sdb_files", ()) and self._accepted_sdb_scan(path) is not None
         )
 
     def _sdb_image_is_saved(self, directory, path):
-        if not self._sdb_is_in_batch(path):
-            return False
         key = self._path_key(path)
+        return self._sdb_is_in_batch(path, key=key) and self._included_sdb_is_saved(directory, path, key)
+
+    def _included_sdb_is_saved(self, directory, path, key):
         if key in self.__dict__.get("_cropped_sdb_files", ()):
             return True
         if not self._directory_has_saved_outputs(directory):
@@ -2554,60 +2509,58 @@ class Step1Frame(SidebarStepFrame):
                 batch.add(record.crop_key(directory))
         return frozenset(batch)
 
-    def _adjacent_uncropped_sdb(self, current_path, direction):
-        """Find an unfinished image in one direction without wrapping."""
-        if not current_path:
-            return None
-        queue = self._sdb_queue_items()
-        current_key = self._path_key(current_path)
-        for position, (_directory, _index, path) in enumerate(queue):
-            if self._path_key(path) == current_key:
-                stop = len(queue) if direction > 0 else -1
-                for candidate in range(position + direction, stop, direction):
-                    directory, index, path = queue[candidate]
-                    if self._sdb_is_in_batch(path) and not self._sdb_image_is_saved(directory, path):
-                        return directory, index, path
-                return None
-        return None
+    def _sdb_queue_summary(self, current_path=None) -> _SdbQueueSummary:
+        """Compute progress and navigation in one pass without caching file state."""
+        current_key = self._path_key(current_path) if current_path else None
+        saved = total = 0
+        previous = following = None
+        found = False
+        for item in self._sdb_queue_items():
+            directory, _index, path = item
+            key = self._path_key(path)
+            # A rejected read-only preview can still be the current row.
+            selected = not found and key == current_key
+            if selected:
+                found = True
+            if not self._sdb_is_in_batch(path, key=key):
+                continue
+            total += 1
+            if self._included_sdb_is_saved(directory, path, key):
+                saved += 1
+            elif not found:
+                previous = item
+            elif not selected and following is None:
+                following = item
+        return _SdbQueueSummary(saved, total, previous if found else None, following)
 
     def _next_sdb_queue_item(self, current_path):
         """Return the next uncropped image across discovered folders."""
-        return self._adjacent_uncropped_sdb(current_path, 1)
+        return self._sdb_queue_summary(current_path).following if current_path else None
 
     def _previous_sdb_queue_item(self, current_path):
         """Return the previous uncropped image across discovered folders."""
-        return self._adjacent_uncropped_sdb(current_path, -1)
+        return self._sdb_queue_summary(current_path).previous if current_path else None
 
-    def _sdb_queue_progress(self):
-        queue = [item for item in self._sdb_queue_items() if self._sdb_is_in_batch(item[2])]
-        saved = sum(self._sdb_image_is_saved(directory, path) for directory, _index, path in queue)
-        return saved, len(queue)
+    def _sdb_queue_progress(self) -> tuple[int, int]:
+        summary = self._sdb_queue_summary()
+        return summary.saved, summary.total
 
     def _update_queue_controls(self):
         """Refresh the saved-image counter and available navigation actions."""
+        summary = self._sdb_queue_summary(getattr(self, "current_file", None))
         progress_var = getattr(self, "queue_progress_var", None)
         if progress_var is not None:
-            saved, total = self._sdb_queue_progress()
-            value = f"({saved}/{total})"
+            value = f"({summary.saved}/{summary.total})"
             if progress_var.get() != value:
                 progress_var.set(value)
-        current_path = getattr(self, "current_file", None)
-        self._set_control_enabled(
-            getattr(self, "back_sdb_btn", None),
-            self._previous_sdb_queue_item(current_path) is not None,
-        )
-        self._set_control_enabled(
-            getattr(self, "next_sdb_btn", None),
-            self._next_sdb_queue_item(current_path) is not None,
-        )
+        self._set_control_enabled(getattr(self, "back_sdb_btn", None), summary.previous is not None)
+        self._set_control_enabled(getattr(self, "next_sdb_btn", None), summary.following is not None)
 
     def _open_queued_sdb(self, directory, index, path):
         """Select and open a queue item without a discard prompt after saving."""
         self._active_sdb_directory = directory
         self._render_sdb_directories()
-        self.sdb_listbox.selection_clear(0, "end")
-        self.sdb_listbox.selection_set(index)
-        self.sdb_listbox.see(index)
+        self.sdb_listbox.select_index(index)
         self._open_raw(path=path)
         return bool(
             self.current_file
@@ -2656,26 +2609,31 @@ class Step1Frame(SidebarStepFrame):
             for path in paths:
                 key = self._path_key(path)
                 if owner and owner.matches(path):
-                    crop = read_analyze(os.path.join(directory, "light"))[0]
-                    digest = owner.source_sha256
+                    crop = self._read_saved_plane(directory)
+                    record = owner
                 else:
                     crop = self._saved_crop_previews.get(key)
                     record = self._preview_records.get(key)
                     if crop is None or not record:
                         raise ValueError("Reopen the SDB and save its crop before continuing.")
-                    digest = record.source_sha256
-                outputs.append(self._write_step2_crop_folder(path, crop, digest))
+                outputs.append(self._write_step2_crop_folder(path, crop, record))
         return outputs
 
     @staticmethod
-    def _write_step2_crop_folder(path, crop, digest):
+    def _write_step2_crop_folder(path, crop, source_record):
         """Publish a complete Light pair together; preserve earlier segmentation outputs."""
         base = os.path.abspath(path) + ".crop"
         with tempfile.TemporaryDirectory(dir=os.path.dirname(base), prefix=".aidas-") as temporary:
             staged = os.path.join(temporary, "crop")
             os.mkdir(staged)
-            write_analyze(os.path.join(staged, "light"), np.stack([crop, crop]))
-            record = stage_crop_record(staged, path, digest, source_in_parent=True)
+            if isinstance(source_record, LegacyCropRecord):
+                from aidas.utils.legacy_crop import write_legacy_copy
+                write_legacy_copy(Path(staged), source_record.header, crop)
+            else:
+                _write_light_pair(staged, crop)
+            record = stage_crop_record(staged, path, source_record.source_sha256, source_in_parent=True)
+            if record.crop_key(base) != source_record.crop_key(os.path.dirname(base)):
+                raise ValueError("The saved Light files changed. Refresh Step 1 and verify the crop.")
             destination = base
             version = 1
             while True:
@@ -2702,6 +2660,11 @@ class Step1Frame(SidebarStepFrame):
         """Recheck both the shared pair and any other in-session crops."""
         self._revalidate_saved_crop_directories(directories=[directory])
         return self._directory_has_saved_outputs(directory)
+
+    def _reopen_changed_crop(self, path):
+        """Restore an exact replacement, or display the raw SDB when verification failed."""
+        directory = os.path.dirname(os.path.abspath(path))
+        self._open_raw(path=path, show_saved=self._sdb_image_is_saved(directory, path))
 
     def _discard_saved_crop_directories(self, directory_keys):
         """Clear all previews backed by these directories in one cache pass."""
@@ -2775,6 +2738,12 @@ class Step1Frame(SidebarStepFrame):
             self._preview_records.pop(path, None)
         if expired:
             notify_workflow_invalidated(self, 1)
+        # A user can restore the matching Light files while a mismatch is on
+        # screen. Clear that warning on refresh without discarding unsaved edits.
+        if (self.__dict__.get("_crop_mismatch") and self.__dict__.get("processed_image") is None
+                and current_directory in verified and verified[current_directory].matches(current)
+                and not self._is_read_only_preview()):
+            return current
         if ((current_directory in changed or (current and self._path_key(current) in expired))
                 and self.__dict__.get("processed_image") is not None
                 and self.__dict__.get("_processed_image_saved", False)):
@@ -2818,7 +2787,7 @@ class Step1Frame(SidebarStepFrame):
             self._resolve_sdb_preview(False)
         stale_current = self._revalidate_saved_crop_directories()
         if stale_current and self._sdb_is_in_batch(stale_current):
-            self._open_raw(path=stale_current, show_saved=False)
+            self._reopen_changed_crop(stale_current)
         if self.__dict__.get("_sdb_preview") is not None:
             self._resolve_sdb_preview(False)
         # A verified crop can be restored without opening its source in the
@@ -2855,6 +2824,9 @@ class Step1Frame(SidebarStepFrame):
         for _directory, _index, path in self._sdb_queue_items():
             if not self._sdb_is_in_batch(path):
                 continue
+            if is_cloud_path(path):
+                self._mark_rejected_sdb(path, _SdbProblem.CLOUD, focus=False)
+                continue
             try:
                 info = detect_sdb_image(path)
                 if info is not None and info.frame_count > 1 and self._accepted_sdb_scan(path) is not None:
@@ -2873,28 +2845,23 @@ class Step1Frame(SidebarStepFrame):
             index,
             background=COLORS.success_soft,
             foreground=COLORS.success,
-            selectbackground=COLORS.primary,
-            selectforeground=COLORS.on_primary,
+            selectbackground=COLORS.success,
+            selectforeground=COLORS.surface,
         )
 
-    @staticmethod
-    def _style_problem_row(listbox, index, problem):
-        if problem is _SdbProblem.MULTIPLE:
-            foreground, background = COLORS.warning, COLORS.warning_soft
-        else:
-            foreground, background = COLORS.danger, COLORS.danger_soft
-        listbox.itemconfigure(index, background=background, foreground=foreground,
-                              selectbackground=foreground, selectforeground=COLORS.surface)
+    def _sdb_image_status(self, directory, path, problem):
+        """Show a saved, accepted scan as complete while retaining its source warning."""
+        if self._sdb_image_is_saved(directory, path):
+            return "success"
+        return problem.severity if problem is not None else "uncropped"
 
     def _refresh_sdb_progress_colors(self):
         """Repaint image and folder rows after crop progress changes."""
         rejected = self.__dict__.get("_rejected_sdbs", {})
-        for index, path in enumerate(self._sdb_files):
-            key = self._path_key(path)
-            if key in rejected:
-                self._style_problem_row(self.sdb_listbox, index, rejected[key])
-            elif self._sdb_image_is_saved(self._active_sdb_directory, path):
-                self._style_completed_row(self.sdb_listbox, index)
+        self.sdb_listbox.update_statuses(
+            self._sdb_image_status(self._active_sdb_directory, path, rejected.get(self._path_key(path)))
+            for path in self._sdb_files
+        )
         if (
             self._active_sdb_directory in self._sdb_directories
             and self._directory_is_complete(self._active_sdb_directory)
@@ -2911,13 +2878,11 @@ class Step1Frame(SidebarStepFrame):
             return
         self._update_image_status()
 
-    def _open_selected_sdb(self):
-        """Open the currently selected SDB file from the list."""
-        sel = self.sdb_listbox.curselection()
-        if not sel:
-            messagebox.showinfo("No selection", "Select an SDB file from the list first.")
-            return
-        self._open_raw(path=self._sdb_files[sel[0]])
+    def _open_sdb_row(self, event):
+        """Open a double-clicked icon or filename, ignoring empty space below the rows."""
+        row = self.sdb_listbox.identify_row(event.y)
+        if row:
+            self._open_raw(path=self._sdb_files[int(row)])
 
     def _check_queue_for_deleted_outputs(self):
         """Keep arrow navigation cheap. Verify contents on open and handoff."""
@@ -3373,7 +3338,7 @@ class Step1Frame(SidebarStepFrame):
                 "<ButtonPress>", "<ButtonRelease>", "<KeyPress>",
                 "<KeyRelease>", "<MouseWheel>", "<<ListboxSelect>>",
             ):
-                binding = self.bind_class(guard_tag, sequence, lambda _event: "break")
+                binding = binding_owner.bind_class(guard_tag, sequence, lambda _event: "break")
                 bindings.append((sequence, binding))
             remaining = [binding_owner]
             while remaining:
@@ -3416,12 +3381,7 @@ class Step1Frame(SidebarStepFrame):
                     pass
             for sequence, binding in bindings:
                 try:
-                    binding_owner.unbind_class(guard_tag, sequence)
-                    # bind_class registers callbacks on the Tk root. Removing
-                    # them through this frame leaves stale root callbacks and
-                    # can fail when the frame is destroyed during the choice.
-                    if binding in (binding_owner.__dict__.get("_tclCommands") or ()):
-                        binding_owner.deletecommand(binding)
+                    unbind_callback(binding_owner, sequence, binding, bindtag=guard_tag)
                 except tk.TclError:
                     pass
             try:
@@ -3728,7 +3688,10 @@ class Step1Frame(SidebarStepFrame):
             return False
         try:
             if remove_pair:
-                for name in ("light.hdr", "light.img", METADATA_NAME):
+                names = ("light.hdr", "light.img")
+                if not isinstance(owner, LegacyCropRecord):
+                    names += (METADATA_NAME,)
+                for name in names:
                     os.remove(os.path.join(directory, name))
         except OSError as exc:
             if not self._folder_has_all_saved_outputs(directory):

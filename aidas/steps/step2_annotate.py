@@ -38,10 +38,21 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 import customtkinter as ctk
 import numpy as np
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
 
+from aidas.steps.worker_dispatch import WorkerDispatchMixin
 from aidas.ai.client import AIWorkerClient
 from aidas.canvas.image_canvas import ImageCanvas, RESAMPLE_NEAREST
+from aidas.steps.step2_pixels import (
+    STANDARD_OUTPUT_HEIGHT,
+    STANDARD_OUTPUT_SLICES,
+    STANDARD_OUTPUT_WIDTH,
+    _bresenham_line as _bresenham_line,
+    polyline_pixel_count as _polyline_pixel_count,
+    polyline_pixels as _polyline_pixels,
+    resize_to_standard_format as _resize_to_standard_format,
+    resize_volume_to_shape as _resize_volume_to_shape,
+)
 from aidas.ui.annotation_guide import AnnotationGuide
 from aidas.ui.batch_selection import BatchFolderScanMixin, BatchSelectionMixin
 from aidas.ui.batch_empty_state import NoValidFilesNotice
@@ -57,16 +68,14 @@ from aidas.utils.batch_summary import format_batch_summary
 from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, find_candidate_directories, skipped_directories_warning
 from aidas.utils.worker_polling import WorkerCompletionGuard
 from aidas.utils.crop_metadata import MISMATCH_MESSAGE, require_current_light
-from aidas.utils.io_utils import read_analyze, read_tiff, write_analyze, scale_image
+from aidas.utils.io_utils import read_analyze, read_tiff, write_analyze
 from aidas.utils.log_paths import app_log_dir
-from aidas.utils.ui_layout import LAYOUT
 from aidas.utils.ui_utils import (
     HoverToolTip,
     notify_workflow_cancelled,
     notify_workflow_invalidated,
     SidebarStepFrame,
     action_button,
-    apply_app_icon_to,
     load_ctk_image,
 )
 
@@ -123,154 +132,6 @@ SUPPORTED_IMAGE_FILETYPES = [
     ("Analyze image", "*.img"),
     ("All files", "*.*"),
 ]
-
-# Standard output dimensions (test1 format: 2 slices, original height, 2133 width)
-STANDARD_OUTPUT_SLICES = 2
-STANDARD_OUTPUT_HEIGHT = 177
-STANDARD_OUTPUT_WIDTH = 2133
-
-
-def _bresenham_line(start, end):
-    """Return integer pixel coordinates for a line using Bresenham's algo.
-
-    start, end -- (x, y) pairs (may be floats); returns list of (x, y) ints
-    covering the discrete line between the points.
-    """
-    x0, y0 = (int(start[0]), int(start[1]))
-    x1, y1 = (int(end[0]), int(end[1]))
-
-    points = []
-    dx = abs(x1 - x0)
-    dy = abs(y1 - y0)
-    sx = 1 if x0 < x1 else -1
-    sy = 1 if y0 < y1 else -1
-    err = dx - dy
-
-    while True:
-        points.append((x0, y0))
-        if x0 == x1 and y0 == y1:
-            break
-        twice_err = 2 * err
-        if twice_err > -dy:
-            err -= dy
-            x0 += sx
-        if twice_err < dx:
-            err += dx
-            y0 += sy
-
-    return points
-
-
-def _polyline_pixels(points):
-    """Convert a polyline (sequence of vertices) into pixel coordinates.
-
-    Uses Bresenham per segment and avoids duplicating shared endpoints.
-    Returns a list of (x, y) integer pixel coordinates.
-    """
-    points = [tuple(map(int, point)) for point in points]
-    if not points:
-        return []
-    if len(points) == 1:
-        return [points[0]]
-
-    pixel_points = []
-    for start, end in zip(points, points[1:]):
-        segment = _bresenham_line(start, end)
-        if pixel_points and segment and pixel_points[-1] == segment[0]:
-            segment = segment[1:]
-        pixel_points.extend(segment)
-
-    return pixel_points or [points[0]]
-
-
-def _polyline_pixel_count(points):
-    """Count Bresenham samples without allocating the rasterized polyline."""
-    vertices = (tuple(map(int, point)) for point in points)
-    previous = next(vertices, None)
-    if previous is None:
-        return 0
-    count = 1
-    for point in vertices:
-        # Each segment includes both endpoints. Its first sample is shared
-        # with the previous segment, including zero-length segments.
-        count += max(abs(point[0] - previous[0]), abs(point[1] - previous[1]))
-        previous = point
-    return count
-
-
-def _resize_to_standard_format(volume_3d):
-    """Resize a 3-D volume (slices, height, width) to standard output format.
-
-    Standard format: (2 slices, original height, 2133 width)
-    Uses pixel replication scaling (no interpolation) to match ImageJ behavior.
-
-    Args:
-        volume_3d: numpy array of shape (n_slices, height, width).
-
-    Returns:
-        Resized array of shape (STANDARD_OUTPUT_SLICES, original height, STANDARD_OUTPUT_WIDTH).
-    """
-    if volume_3d.ndim != 3:
-        raise ValueError(f"Expected 3-D volume, got shape {volume_3d.shape}")
-    
-    current_slices, current_height, current_width = volume_3d.shape
-    target_slices = STANDARD_OUTPUT_SLICES
-    target_height = current_height
-    target_width = STANDARD_OUTPUT_WIDTH
-    
-    # If already at target size, return as-is
-    if (current_slices == target_slices and current_height == target_height 
-        and current_width == target_width):
-        return volume_3d.copy()
-    
-    # Resize each slice independently using nearest-neighbor indexing so the
-    # original dtype is preserved for 16-bit LIGHT volumes.
-    y_idx = np.arange(current_height, dtype=np.int64)
-    x_idx = np.floor(np.arange(target_width) * current_width / target_width).astype(np.int64)
-    y_idx = np.clip(y_idx, 0, current_height - 1)
-    x_idx = np.clip(x_idx, 0, current_width - 1)
-
-    resized_slices = []
-    for s in range(min(current_slices, target_slices)):
-        slice_data = volume_3d[s]
-        resized_arr = np.ascontiguousarray(slice_data[np.ix_(y_idx, x_idx)])
-        resized_slices.append(resized_arr)
-
-    # If we need more slices (shouldn't happen), pad with zeros
-    while len(resized_slices) < target_slices:
-        resized_slices.append(np.zeros((target_height, target_width), dtype=volume_3d.dtype))
-
-    return np.stack(resized_slices[:target_slices], axis=0)
-
-
-def _resize_volume_to_shape(volume_3d, target_shape):
-    """Resize a 3-D volume to an exact (slices, height, width) shape."""
-    if volume_3d.ndim != 3:
-        raise ValueError(f"Expected 3-D volume, got shape {volume_3d.shape}")
-
-    target_slices, target_height, target_width = (int(v) for v in target_shape)
-    current_slices, current_height, current_width = volume_3d.shape
-    if (
-        current_slices == target_slices
-        and current_height == target_height
-        and current_width == target_width
-    ):
-        return volume_3d.copy()
-
-    y_idx = np.floor(np.arange(target_height) * current_height / target_height).astype(np.int64)
-    x_idx = np.floor(np.arange(target_width) * current_width / target_width).astype(np.int64)
-    y_idx = np.clip(y_idx, 0, current_height - 1)
-    x_idx = np.clip(x_idx, 0, current_width - 1)
-
-    resized_slices = []
-    for s in range(min(current_slices, target_slices)):
-        slice_data = volume_3d[s]
-        resized_slices.append(np.ascontiguousarray(slice_data[np.ix_(y_idx, x_idx)]))
-
-    while len(resized_slices) < target_slices:
-        resized_slices.append(np.zeros((target_height, target_width), dtype=volume_3d.dtype))
-
-    return np.stack(resized_slices[:target_slices], axis=0)
 
 
 class Step2BatchSegmentationTable(BatchSelectionMixin, ttk.Frame):
@@ -791,7 +652,7 @@ class Step2BatchSegmentationSelectionPanel(BatchFolderScanMixin, ttk.Frame):
         self.step_frame._close_step2_batch_segmentation_panel(restore_previous=True)
 
 
-class Step2Frame(SidebarStepFrame):
+class Step2Frame(WorkerDispatchMixin, SidebarStepFrame):
     """GUI panel for tracing boundary lines and exporting pixel coordinates.
 
     This frame manages the complete Step 2 workflow:
@@ -1370,29 +1231,14 @@ class Step2Frame(SidebarStepFrame):
         self.fovea_x_entry_var = tk.StringVar(value="")
         self.fovea_x_entry_var.trace_add("write", self._on_fovea_x_entry_changed)
 
-        # Reserve the final workflow actions in the non-scrolling sidebar
-        # shell.  The Segmentation card is taller than the compact Modern
-        # viewport, so keeping these actions in that card can put every save
-        # and handoff button below the visible area.
-        self.step_actions_footer = ttk.Frame(
-            self.sidebar_shell,
-            style="AIDaS.Sidebar.TFrame",
-        )
-        self.step_actions_footer.pack(
-            side="bottom",
-            fill="x",
-            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
-            pady=(0, LAYOUT.space_sm),
-            before=self.sidebar,
-        )
-        saved_buttons = ttk.Frame(
-            self.step_actions_footer,
-            style="AIDaS.Sidebar.TFrame",
+        self.step_actions_footer = self.add_sidebar_footer()
+        saved_buttons = ctk.CTkFrame(
+            self.step_actions_footer, fg_color="transparent", corner_radius=0,
         )
         saved_buttons.pack(fill="x", padx=2)
         saved_buttons.grid_columnconfigure(0, weight=1, uniform="save_actions")
         saved_buttons.grid_columnconfigure(1, weight=1, uniform="save_actions")
-        self.saved_buttons_frame = saved_buttons  # Store reference for later state management
+        self.saved_buttons_frame = saved_buttons
         # ttk.Button(saved_buttons, text="Export CSV", command=self._export_csv).pack(
         #     side="left",
         #     expand=True,
@@ -1419,15 +1265,11 @@ class Step2Frame(SidebarStepFrame):
             tooltip="Save every completed batch result.",
         )
         self.save_all_button.grid(row=0, column=1, sticky="ew", padx=(2, 0))
-        ttk.Separator(saved_buttons, orient="horizontal").grid(
-            row=1, column=0, columnspan=2, sticky="ew",
-            pady=(LAYOUT.space_xs, 6),
-        )
         self.continue_to_step3_button_icon = load_ctk_image(
             self, "flat-color-icons--right.png", size=20
         )
         self.continue_to_step3_button = AppButton(
-            saved_buttons,
+            self.step_actions_footer,
             text="Go to Step 3",
             variant="success",
             command=self._save_all_and_continue_to_step3_button,
@@ -1439,12 +1281,7 @@ class Step2Frame(SidebarStepFrame):
             self.continue_to_step3_button,
             "Save all results and continue to flattening.",
         )
-        self.continue_to_step3_button.grid(
-            row=2,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-        )
+        self.pack_footer_action(self.continue_to_step3_button)
 
         # help_section = self.add_sidebar_section("How to Trace", padding=3, pady=(2, 6))
         # help_box = help_section.body
@@ -3767,15 +3604,6 @@ class Step2Frame(SidebarStepFrame):
         trace_listbox.selection_set(index)
         trace_listbox.see(index)
 
-    def _on_saved_boundary_selected(self, _event):
-        trace_listbox = getattr(self, "trace_listbox", None)
-        if trace_listbox is None:
-            return
-        selection = trace_listbox.curselection()
-        if not selection:
-            return
-        name = self.boundary_order[selection[0]]
-
     def _update_active_trace_summary(self):
         if self.active_boundary is None:
             self.active_trace_var.set("No active boundary")
@@ -5066,52 +4894,16 @@ class Step2Frame(SidebarStepFrame):
         if hasattr(self, "boundary_completed_listbox"):
             self.boundary_completed_listbox.configure(state=listbox_state)
         
-        # Disable/enable entire fovea frame during segmentation
-        if running:
-            if hasattr(self, "fovea_frame"):
-                # Recursively disable all controls in the fovea frame
-                def disable_widget(widget):
-                    try:
-                        widget.configure(state="disabled")
-                    except Exception:
-                        pass
-                    for child in widget.winfo_children():
-                        disable_widget(child)
-                disable_widget(self.fovea_frame)
-            # Also disable save/export buttons frame
-            if hasattr(self, "saved_buttons_frame"):
-                def disable_widget(widget):
-                    try:
-                        widget.configure(state="disabled")
-                    except Exception:
-                        pass
-                    for child in widget.winfo_children():
-                        disable_widget(child)
-                disable_widget(self.saved_buttons_frame)
-        else:
-            if hasattr(self, "fovea_frame"):
-                # Recursively enable all controls in the fovea frame
-                def enable_widget(widget):
-                    # Skip the LabelFrame itself, just enable children
-                    for child in widget.winfo_children():
-                        try:
-                            child.configure(state="normal")
-                        except Exception:
-                            pass
-                        enable_widget(child)
-                enable_widget(self.fovea_frame)
-                # Then properly update fovea controls state based on image availability.
-                self._set_fovea_controls_enabled(self.image_data is not None)
-            # Also re-enable save/export buttons
-            if hasattr(self, "saved_buttons_frame"):
-                def enable_widget(widget):
-                    for child in widget.winfo_children():
-                        try:
-                            child.configure(state="normal")
-                        except Exception:
-                            pass
-                        enable_widget(child)
-                enable_widget(self.saved_buttons_frame)
+        def set_child_states(parent: tk.Misc) -> None:
+            for child in parent.winfo_children():
+                self._set_control_enabled(child, not running)
+                set_child_states(child)
+
+        for panel in (getattr(self, "fovea_frame", None), getattr(self, "step_actions_footer", None)):
+            if panel is not None:
+                set_child_states(panel)
+        if not running and hasattr(self, "fovea_frame"):
+            self._set_fovea_controls_enabled(self.image_data is not None)
 
         # Re-apply semantic action states after the recursive frame toggle.
         # The fixed footer is outside ``segmentation_frame``, and Save/Save
@@ -5316,72 +5108,6 @@ class Step2Frame(SidebarStepFrame):
             self._set_segmentation_running(False)
             self._restore_unfinished_ai_trace(state)
             messagebox.showerror("AI segmentation failed", str(exc))
-
-
-    def _start_worker_dispatch(self, worker, on_missing):
-        self._stop_worker_dispatch()
-        self._worker_ui_events = queue.Queue()
-        self._worker_ui_completion = WorkerCompletionGuard(worker)
-        self._worker_ui_missing = on_missing
-        self._worker_ui_completed = False
-        self._worker_ui_dispatch = (worker, self._worker_ui_events)
-        self._worker_ui_poll_after_id = self.after(50, self._poll_worker_dispatch)
-
-    def _post_worker_ui(self, callback, *, terminal=False):
-        if self.__dict__.get("_closing", False):
-            return
-        # Direct calls from the owning thread remain useful for synchronous
-        # handlers. Background workers only publish plain Python queue entries.
-        if threading.current_thread() is threading.main_thread():
-            callback()
-            return
-        dispatch = self.__dict__.get("_worker_ui_dispatch")
-        if dispatch is not None and dispatch[0] is threading.current_thread():
-            dispatch[1].put((callback, terminal))
-
-    def _poll_worker_dispatch(self):
-        self._worker_ui_poll_after_id = None
-        if self.__dict__.get("_closing", False):
-            return
-        generation = self.__dict__.get("_worker_ui_generation", 0)
-        events = self.__dict__.get("_worker_ui_events")
-        if events is None:
-            return
-        empty = False
-        try:
-            for _ in range(200):
-                try:
-                    callback, terminal = events.get_nowait()
-                except queue.Empty:
-                    empty = True
-                    break
-                if terminal:
-                    if self._worker_ui_completed:
-                        continue
-                    self._worker_ui_completed = True
-                callback()
-                if generation != self._worker_ui_generation:
-                    return
-        finally:
-            if (not self.__dict__.get("_closing", False)
-                    and generation == self._worker_ui_generation):
-                if (empty and not self._worker_ui_completed
-                        and self._worker_ui_completion.missing_result()):
-                    self._worker_ui_completed = True
-                    self._worker_ui_missing()
-                if (generation == self._worker_ui_generation
-                        and (not self._worker_ui_completed or not events.empty())):
-                    self._worker_ui_poll_after_id = self.after(50, self._poll_worker_dispatch)
-
-    def _stop_worker_dispatch(self):
-        self._worker_ui_generation = self.__dict__.get("_worker_ui_generation", 0) + 1
-        pending = self.__dict__.get("_worker_ui_poll_after_id")
-        self._worker_ui_poll_after_id = None
-        if pending is not None:
-            self.after_cancel(pending)
-        # Detach in constant time: a live producer must not prolong closing.
-        self._worker_ui_dispatch = None
-        self._worker_ui_events = None
 
     def _restore_unfinished_ai_trace(self, state):
         if not self.is_manual_segmentation_enabled():

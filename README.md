@@ -61,24 +61,40 @@ conda activate aidas
 
 ## 5. Input Data Requirements
 
-### Pre Analysis
+### E2E pre-analysis
 
-Use **Pre Analysis** to convert one OCT scan from a Heidelberg CMDb `.e2e`
-archive. If you already have `.sdb` files, go directly to **Step 1**.
+Use **E2E pre-analysis** to convert one OCT scan from a Heidelberg CMDb `.e2e`
+archive. For an existing `.sdb` file, use the second tab, **Load and Crop .SDB**.
+If you select an SDB through **File → Open E2E or SDB...** or paste its path, choose **1 Load and Crop .SDB**
+in the on-canvas message to open that file for cropping. **Cancel** keeps your
+current E2E selection.
 
-1. Choose an archive with the green folder button or paste its path and press
-   **Enter**. AIDaS remembers the last E2E path you opened. After a restart,
-   press **Enter** or **Refresh** to load it. **Home** clears the saved path
-   and preview.
-2. Select a row in the sidebar by series ID and scan count. Use the arrows
-   or slider above the canvas to select an OCT scan. The combined preview
-   shows the infrared image above the OCT. You can also inspect either
-   image separately.
+Work from a local folder outside cloud sync. On Windows, AIDaS checks selected
+E2E and SDB files and folders for registered sync locations and offline
+files. Even a downloaded file inside a detected sync folder needs a separate
+local copy. If **Local copy required** appears, download the file if needed,
+copy it to a folder on your local disk outside cloud sync, then choose that
+copy. Keep related SDB, EDB and crop files together when copying a study.
+
+1. Click the green folder button and choose the folder containing your
+   `.e2e` files. The upper list shows the files directly inside that folder.
+   AIDaS previews the first file automatically. Click another filename
+   to see its series and scans in the lower list.
+2. Expand a **Series ID** in the lower list and click an OCT scan. You can
+   also move through the scans using the arrows or slider above the canvas.
+   The combined preview shows the infrared image above the OCT. You can
+   also inspect either image separately.
 3. Select **Convert to SDB** and save under a new name, preferably in a
    separate output folder. Existing files are protected. After verification,
    **Convert to SDB** becomes inactive and **Go to Step 1** turns green.
    Select it to open the saved scan for cropping, or choose a different
    scan to convert it.
+
+You can also paste a folder or file path and press **Enter**, or open a
+specific file through **File → Open E2E or SDB...**. **Refresh** updates the
+file list and reloads the selection. After a restart, press **Enter** or
+**Refresh** to reopen the remembered folder and file. **Home** clears
+the saved path, both lists and the preview.
 
 The converter copies the original 16-bit OCT, its infrared image, and three
 auxiliary image records from the E2E. These must belong to the same series
@@ -96,7 +112,7 @@ The supported single-scan layout is based on the four paired exports in
 `Examples/E2Es and sdbs`. Run `python -m unittest tests.data.test_e2e_converter`
 to check the local pairs when available and the synthetic fixtures.
 
-### Step 1
+### Step 1 — Load and Crop .SDB
 
 Choose a folder containing `.sdb` files directly or in nested folders.
 
@@ -112,11 +128,21 @@ in Windows Explorer. It records the SDB filename, app version and SHA-256
 fingerprints of the SDB and both Light files. The image filenames and formats
 stay the same. Keep the record with the images when moving a folder.
 
-If **Saved Crop Mismatch** appears, check the original SDB on the canvas.
-An earlier crop may belong to a different SDB, a file may have changed, or
-the crop may predate these checks. Step 1 leaves the files in place until
-you click **Crop & Scale** to replace them. To preserve previous work, copy
-the new SDB into a separate empty folder and crop it there.
+For older folders without a record, AIDaS reads `light.hdr` and compares the
+pixels in `light.img` with the original SDB. It checks that any duplicated
+slices and tripled columns agree before comparing every 16-bit value in the
+crop with a rectangular region of the original scan. A unique exact
+match counts as **Cropped** and is ready for Step 2. For a multi-scan SDB,
+confirm the matching scan with **Continue**. Verification leaves the original
+files intact, including any bright pixels in the older crop. AIDaS repeats
+the check when it reopens these files.
+
+If **Saved crop not verified for this SDB** appears, check the source file.
+An edited pixel, conflicting records, or a crop matching several sources can
+prevent verification. AIDaS always checks an existing record and requires its
+fingerprints to match. Step 1 leaves the files in place until you choose
+**Crop & Scale** to replace them. To keep both versions, copy the SDB into a
+separate empty folder and crop it there.
 
 **Go to Step 2** loads only the verified crops from the current Step 1 batch.
 Review the selection and choose **Run** as usual. Step 2 checks the crops
@@ -657,7 +683,7 @@ aidas/
 |-- canvas/                Reusable image display and annotation canvas
 |-- core/                  Preferences and single-instance lifecycle
 |-- services/              Update discovery, download, installation, and update UI
-|-- steps/                 Optional Pre Analysis and five OCT workflow screens
+|-- steps/                 Optional E2E pre-analysis and five OCT workflow screens
 |-- ui/                    Centralized theme, appearance, and shared UI components
 `-- utils/                 Shared filesystem, image, I/O, logging, and UI helpers
 ```

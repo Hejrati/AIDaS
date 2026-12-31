@@ -161,7 +161,7 @@ class ProgressBadgeUpdateTests(unittest.TestCase):
 
     def test_repeated_state_skips_native_canvas_mutations(self):
         circle = self._circle()
-        with mock.patch("aidas.ui.components.ctk.get_appearance_mode", return_value="Dark"):
+        with mock.patch.object(ctk, "get_appearance_mode", return_value="Dark"):
             circle._apply_aidas_theme()
             circle.configure.reset_mock()
             circle.itemconfig.reset_mock()
@@ -177,9 +177,7 @@ class ProgressBadgeUpdateTests(unittest.TestCase):
             ("Light", "#abcdef", "#000000", "#eeeeee"),
             ("Dark", "#123456", "#ffffff", "#111111"),
         ):
-            with self.subTest(mode=mode), mock.patch(
-                "aidas.ui.components.ctk.get_appearance_mode", return_value=mode,
-            ):
+            with self.subTest(mode=mode), mock.patch.object(ctk, "get_appearance_mode", return_value=mode):
                 circle.configure.reset_mock()
                 circle.itemconfig.reset_mock()
                 circle._apply_aidas_theme()
@@ -191,7 +189,7 @@ class ProgressBadgeUpdateTests(unittest.TestCase):
 
     def test_text_and_completion_changes_still_repaint(self):
         circle = self._circle()
-        with mock.patch("aidas.ui.components.ctk.get_appearance_mode", return_value="Dark"):
+        with mock.patch.object(ctk, "get_appearance_mode", return_value="Dark"):
             circle._apply_aidas_theme()
             circle.itemconfig.reset_mock()
             circle.update_state("#00aa00", "#ffffff", "\u2713")
@@ -316,6 +314,34 @@ class TabCanvasUpdateTests(unittest.TestCase):
 
 
 class HeaderAssetConstructionTests(unittest.TestCase):
+    def test_workflow_header_assets_use_the_header_interpreter(self):
+        try:
+            first = tk.Tk()
+            self.addCleanup(first.destroy)
+            first.withdraw()
+            owner = ctk.CTk()
+            self.addCleanup(owner.destroy)
+            owner.withdraw()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        self.assertIsNot(tk._default_root, owner)
+        assets = PROJECT_ROOT / "assets"
+        header = WorkflowHeader(
+            owner, version="test", on_step_selected=lambda _index: None,
+            logo_path=str(assets / "aidas.png"),
+            settings_icon_path=str(assets / "iconify-fluent-color--settings-32.png"),
+            help_icon_path=str(assets / "iconify-fluent-color--question-circle-32.png"),
+        )
+        for image, size in (
+            (header.logo_image, 34), (header.settings_image, 24),
+            (header.help_image, 24), (header.feedback_image, 24),
+        ):
+            self.assertEqual(image.cget("size"), (size, size))
+            for mode in ("light", "dark"):
+                photo = image.create_scaled_photo_image(1.5, mode)
+                self.assertIs(photo.tk, owner.tk)
+                self.assertIn(str(photo), owner.tk.call("image", "names"))
+
     def test_supplied_assets_do_not_render_discarded_fallbacks(self):
         try:
             root = ctk.CTk()

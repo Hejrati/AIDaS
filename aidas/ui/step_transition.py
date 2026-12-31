@@ -4,6 +4,7 @@ import math
 import time
 import tkinter as tk
 
+from aidas.ui.bindings import unbind_callback
 from aidas.ui.theme import COLOR_PAIRS, resolve_color
 
 
@@ -64,14 +65,16 @@ class StepTransition(tk.Toplevel):
         owner = self.master.winfo_toplevel()
         self._geometry_watchers = set()
         widget = target
+        # CTkFrame.bind redirects to its canvas and returns no callback ID.
+        # Watch the frame itself so cleanup can remove just our own handlers.
         while widget is not None:
             self._geometry_watchers.add(widget)
-            binding = widget.bind("<Configure>", self._invalidate_target, add="+")
+            binding = tk.Misc.bind(widget, "<Configure>", self._invalidate_target, add="+")
             self._bindings.append((widget, "<Configure>", binding))
             if widget is owner:
                 break
             widget = widget.master
-        binding = target.bind("<Destroy>", self._target_destroyed, add="+")
+        binding = tk.Misc.bind(target, "<Destroy>", self._target_destroyed, add="+")
         self._bindings.append((target, "<Destroy>", binding))
         self._on_complete = on_complete
         self.canvas.itemconfigure(self._number, text=str(number))
@@ -147,7 +150,7 @@ class StepTransition(tk.Toplevel):
     def _clear_bindings(self):
         for widget, sequence, binding in self._bindings:
             try:
-                widget.unbind(sequence, binding)
+                unbind_callback(widget, sequence, binding)
             except tk.TclError:
                 pass
         self._bindings.clear()

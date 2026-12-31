@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+from math import cos, pi, sin
 from pathlib import Path
-from math import cos, sin, pi
-import time
 import tkinter as tk
 from typing import Callable, Sequence
 
 import customtkinter as ctk
-from aidas.ui.scrolling_text import ScrollingText
 from PIL import Image, ImageDraw, ImageTk
 
 from aidas.ui.images import OwnedCTkImage
+from aidas.ui.scrolling_text import ScrollingText
 from aidas.ui.theme import COLOR_PAIRS, CONTROLS, SHAPES, TYPOGRAPHY
+from aidas.ui.workflow_labels import E2E_TAB_NAME, SDB_TAB_NAME, WORKFLOW_LABELS
+from aidas.ui.workflow_progress import ProgressCircle, WorkflowProgressStrip
 from aidas.utils.ui_utils import HoverToolTip, _tint_icon
 
 
@@ -224,51 +225,28 @@ class AppButton(ctk.CTkButton):
 
     @staticmethod
     def _variant_palette(variant: str):
-        palettes = {
-            "primary": {
-                "fg_color": COLOR_PAIRS["primary"],
-                "hover_color": COLOR_PAIRS["primary_hover"],
-                "text_color": COLOR_PAIRS["on_primary"],
-                "border_color": COLOR_PAIRS["primary"],
-            },
-            "danger": {
-                "fg_color": COLOR_PAIRS["danger"],
-                "hover_color": COLOR_PAIRS["danger_hover"],
-                "text_color": COLOR_PAIRS["on_primary"],
-                "border_color": COLOR_PAIRS["danger"],
-            },
-            "success": {
-                "fg_color": COLOR_PAIRS["success_button"],
-                "hover_color": COLOR_PAIRS["success_hover"],
-                "text_color": COLOR_PAIRS["on_success_button"],
-                "border_color": COLOR_PAIRS["success_button"],
-            },
-            "warning": {
-                "fg_color": COLOR_PAIRS["warning"],
-                "hover_color": COLOR_PAIRS["warning_hover"],
-                "text_color": COLOR_PAIRS["on_primary"],
-                "border_color": COLOR_PAIRS["warning"],
-            },
-            "exclude": {
-                "fg_color": COLOR_PAIRS["exclude"],
-                "hover_color": COLOR_PAIRS["exclude_hover"],
-                "text_color": COLOR_PAIRS["on_primary"],
-                "border_color": COLOR_PAIRS["exclude"],
-            },
-            "ghost": {
+        if variant in {"primary", "danger", "success", "warning", "exclude"}:
+            success = variant == "success"
+            fill = COLOR_PAIRS["success_button" if success else variant]
+            return {
+                "fg_color": fill,
+                "hover_color": COLOR_PAIRS[f"{variant}_hover"],
+                "text_color": COLOR_PAIRS["on_success_button" if success else "on_primary"],
+                "border_color": fill,
+            }
+        if variant == "ghost":
+            return {
                 "fg_color": "transparent",
                 "hover_color": COLOR_PAIRS["primary_soft"],
                 "text_color": COLOR_PAIRS["text"],
                 "border_color": COLOR_PAIRS["border"],
-            },
-            "secondary": {
-                "fg_color": COLOR_PAIRS["button"],
-                "hover_color": COLOR_PAIRS["button_hover"],
-                "text_color": COLOR_PAIRS["text"],
-                "border_color": COLOR_PAIRS["border_strong"],
-            },
+            }
+        return {
+            "fg_color": COLOR_PAIRS["button"],
+            "hover_color": COLOR_PAIRS["button_hover"],
+            "text_color": COLOR_PAIRS["text"],
+            "border_color": COLOR_PAIRS["border_strong"],
         }
-        return palettes.get(variant, palettes["secondary"])
 
     def set_variant(self, variant: str) -> None:
         """Change semantic emphasis while preserving state and geometry."""
@@ -279,16 +257,8 @@ class AppButton(ctk.CTkButton):
     def _disabled_palette(self):
         """Return a neutral palette while preserving a composite's silhouette."""
 
-        disabled = dict(self._DISABLED_PALETTE)
-        # Interface tokens are selected before widgets are built, whereas this
-        # class-level compatibility constant is initialized at import time.
-        # Resolve the color values here so Classic launches use the v2 palette.
-        disabled.update(
-            fg_color=COLOR_PAIRS["surface_subtle"],
-            hover_color=COLOR_PAIRS["surface_subtle"],
-            border_color=COLOR_PAIRS["border"],
-            border_width=SHAPES.border_width,
-        )
+        # A shallow copy keeps the live color pairs and isolates each button's corners.
+        disabled = self._DISABLED_PALETTE.copy()
         enabled_corners = self._enabled_palette.get("background_corner_colors")
         if enabled_corners is not None:
             enabled_fill = self._enabled_palette.get("fg_color")
@@ -639,20 +609,10 @@ class AppSplitButton(ctk.CTkFrame):
         # each display scale without depending on a font's triangle glyph.
         chevron_source_size = self.CHEVRON_SIZE * 4
 
-        def chevron_image(color):
-            source = AppOptionMenu._chevron_image(chevron_source_size, color)
-            glyph = source.crop(source.getbbox())
-            centered = Image.new("RGBA", source.size)
-            centered.paste(glyph, (
-                (source.width - glyph.width) // 2,
-                (source.height - glyph.height) // 2,
-            ))
-            return centered
-
         chevron = OwnedCTkImage(
             self,
-            light_image=chevron_image(text_color[0]),
-            dark_image=chevron_image(text_color[1]),
+            light_image=AppOptionMenu._chevron_image(chevron_source_size, text_color[0]),
+            dark_image=AppOptionMenu._chevron_image(chevron_source_size, text_color[1]),
             size=(self.CHEVRON_SIZE, self.CHEVRON_SIZE),
         )
         self.options_button = _SplitOptionsButton(
@@ -796,6 +756,15 @@ class WorkflowNavigation(ctk.CTkFrame):
         )
 
 
+def _header_asset(master, path: str | None, size: int) -> OwnedCTkImage | None:
+    """Load an optional full-color header image into its widget's Tk interpreter."""
+    if not path or not Path(path).is_file():
+        return None
+    with Image.open(path) as source:
+        image = source.convert("RGBA")
+    return OwnedCTkImage(master, light_image=image, dark_image=image, size=(size, size))
+
+
 def _header_action_icon(kind: str, color: str) -> Image.Image:
     """Render matching 384px glyphs from geometry, independent of installed fonts."""
 
@@ -866,14 +835,7 @@ def _header_action_icon(kind: str, color: str) -> Image.Image:
 class WorkflowHeader(ctk.CTkFrame):
     """Brand bar, workflow navigation, and appearance control for the app."""
 
-    DEFAULT_STEPS = (
-        "Pre Analysis",
-        "1  Load & Crop",
-        "2  Segment",
-        "3  Flatten",
-        "4  rrMCP/AR",
-        "5  Create Excel File",
-    )
+    DEFAULT_STEPS = WORKFLOW_LABELS
 
     def __init__(
         self,
@@ -913,15 +875,8 @@ class WorkflowHeader(ctk.CTkFrame):
         )
         logo_holder.grid(row=0, column=0, rowspan=2, padx=(0, 10))
         logo_holder.grid_propagate(False)
-        self.logo_image = None
-        if logo_path and Path(logo_path).is_file():
-            with Image.open(logo_path) as source:
-                logo = source.convert("RGBA").copy()
-            self.logo_image = ctk.CTkImage(
-                light_image=logo,
-                dark_image=logo,
-                size=(34, 34),
-            )
+        self.logo_image = _header_asset(logo_holder, logo_path, 34)
+        if self.logo_image is not None:
             ctk.CTkLabel(logo_holder, text="", image=self.logo_image).place(relx=0.5, rely=0.5, anchor="center")
         else:
             ctk.CTkLabel(
@@ -987,63 +942,38 @@ class WorkflowHeader(ctk.CTkFrame):
                 size=(24, 24),
             )
 
-        if settings_icon_path and Path(settings_icon_path).is_file():
-            with Image.open(settings_icon_path) as source:
-                settings_icon = source.convert("RGBA").copy()
-            self.settings_image = OwnedCTkImage(
-                header_actions, light_image=settings_icon, dark_image=settings_icon,
-                size=(24, 24),
-            )
-        else:
-            self.settings_image = action_image("settings", "#526174", "#E2E8F0")
-        if help_icon_path and Path(help_icon_path).is_file():
-            with Image.open(help_icon_path) as source:
-                help_icon = source.convert("RGBA").copy()
-            self.help_image = OwnedCTkImage(
-                header_actions, light_image=help_icon, dark_image=help_icon,
-                size=(24, 24),
-            )
-        else:
-            self.help_image = action_image("help", "#176DA6", "#69C2FF")
+        self.settings_image = _header_asset(header_actions, settings_icon_path, 24) or action_image(
+            "settings", "#526174", "#E2E8F0",
+        )
+        self.help_image = _header_asset(header_actions, help_icon_path, 24) or action_image(
+            "help", "#176DA6", "#69C2FF",
+        )
         self.feedback_image = action_image("feedback", "#334155", "#FFFFFF")
-        self.settings_button = ctk.CTkButton(
-            header_actions,
-            text="",
-            image=self.settings_image,
-            command=on_settings_selected,
-            state="normal" if on_settings_selected is not None else "disabled",
-            width=36,
-            height=36,
-            corner_radius=SHAPES.corner_radius_md,
-            border_width=SHAPES.border_width,
-            border_color=COLOR_PAIRS["border_strong"],
-            fg_color=COLOR_PAIRS["button"],
-            hover_color=COLOR_PAIRS["button_hover"],
-            text_color=COLOR_PAIRS["text"],
-            font=ctk.CTkFont(family="Segoe Fluent Icons", size=21),
-            anchor="center",
+
+        def header_button(image, command, border_color):
+            return ctk.CTkButton(
+                header_actions,
+                text="",
+                image=image,
+                command=command,
+                state="normal" if command is not None else "disabled",
+                width=36,
+                height=36,
+                corner_radius=SHAPES.corner_radius_md,
+                border_width=SHAPES.border_width,
+                border_color=border_color,
+                fg_color=COLOR_PAIRS["button"],
+                hover_color=COLOR_PAIRS["button_hover"],
+                anchor="center",
+            )
+
+        self.settings_button = header_button(
+            self.settings_image, on_settings_selected, COLOR_PAIRS["header_settings_border"],
         )
         self.settings_button.pack(side="left", padx=(0, 4))
         self.settings_tooltip = HoverToolTip(self.settings_button, "Open settings")
-        self.help_button = ctk.CTkButton(
-            header_actions,
-            text="",
-            image=self.help_image,
-            command=on_help_selected,
-            state="normal" if on_help_selected is not None else "disabled",
-            width=36,
-            height=36,
-            corner_radius=SHAPES.corner_radius_md,
-            border_width=SHAPES.border_width,
-            border_color=COLOR_PAIRS["primary"],
-            fg_color=COLOR_PAIRS["button"],
-            hover_color=COLOR_PAIRS["primary_soft"],
-            text_color=COLOR_PAIRS["primary"],
-            font=ctk.CTkFont(
-                family="Segoe Fluent Icons",
-                size=21,
-            ),
-            anchor="center",
+        self.help_button = header_button(
+            self.help_image, on_help_selected, COLOR_PAIRS["primary"],
         )
         self.help_button.pack(side="left")
         self.help_tooltip = HoverToolTip(
@@ -1051,13 +981,8 @@ class WorkflowHeader(ctk.CTkFrame):
             "Open the AIDaS workflow tutorial",
         )
 
-        self.feedback_button = ctk.CTkButton(
-            header_actions, text="", image=self.feedback_image, command=on_feedback_selected,
-            state="normal" if on_feedback_selected is not None else "disabled",
-            width=36, height=36, corner_radius=SHAPES.corner_radius_md,
-            border_width=SHAPES.border_width, border_color=COLOR_PAIRS["border_strong"],
-            fg_color=COLOR_PAIRS["button"], hover_color=COLOR_PAIRS["button_hover"],
-            anchor="center",
+        self.feedback_button = header_button(
+            self.feedback_image, on_feedback_selected, COLOR_PAIRS["header_feedback_border"],
         )
         self.feedback_button.pack(side="left", padx=(4, 0))
         self.feedback_button._canvas.configure(takefocus=1)
@@ -1125,294 +1050,12 @@ class AppStatusBar(ctk.CTkFrame):
         self.label.configure(text=text)
 
 
-def _resolve_color(widget, color):
-    if hasattr(widget, "_apply_appearance_mode"):
-        return widget._apply_appearance_mode(color)
-    if isinstance(color, (list, tuple)):
-        mode = ctk.get_appearance_mode()
-        return color[0] if mode.lower() == "light" else color[1]
-    return color
-
-class ProgressCircle(tk.Canvas):
-    NUMBER_FONT_FAMILY = TYPOGRAPHY.family
-    NUMBER_FONT_WEIGHT = "bold"
-
-    @staticmethod
-    def default_number_font_size(size: int) -> int:
-        """Return the numeral size used by workflow progress markers."""
-
-        return max(9, int(size) // 3)
-
-    def __init__(self, master, size=24, text="", bg_color=None, font_size=None):
-        self.size = size
-        self.bg_color_ref = bg_color
-        self._fill_color_ref = ""
-        self._text_color_ref = "black"
-        self._state_text = text
-        self._pulse_amount = 0.0
-        self._status_photo = None
-        self._status_signature = None
-        self.font_size = (
-            font_size
-            if font_size is not None
-            else self.default_number_font_size(size)
-        )
-        bg = _resolve_color(master, bg_color) if bg_color else "#000000"
-        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0)
-        self.oval_id = self.create_oval(1, 1, size-1, size-1, fill="", outline="")
-        self.text_id = self.create_text(
-            size/2, size/2,
-            text=text,
-            font=(
-                self.NUMBER_FONT_FAMILY,
-                self.font_size,
-                self.NUMBER_FONT_WEIGHT,
-            ),
-            fill="black"
-        )
-        self._status_icon_id = self.create_image(0, 0, anchor="nw", state="hidden")
-
-    def _sync_status_icon(self, color):
-        """Render completed/cancelled marks without relying on font glyphs."""
-        if self._state_text not in ("\u2713", "\u00d7"):
-            self.itemconfig(self._status_icon_id, state="hidden")
-            return
-        signature = (self._state_text, color)
-        if signature != self._status_signature:
-            scale = 8
-            image = Image.new("RGBA", (self.size * scale,) * 2)
-            unit = self.size * scale / 24
-            paths = (
-                (((6, 12), (10, 16), (18, 8)),)
-                if self._state_text == "\u2713"
-                else (((8, 8), (16, 16)), ((16, 8), (8, 16)))
-            )
-            draw = ImageDraw.Draw(image)
-            stroke = max(1, round(2 * unit))
-            radius = stroke / 2
-            for path in paths:
-                points = [(x * unit, y * unit) for x, y in path]
-                draw.line(points, fill=color, width=stroke, joint="curve")
-                for x, y in points:
-                    draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=color)
-            self._status_photo = ImageTk.PhotoImage(
-                _tint_icon(image.resize((self.size, self.size), Image.Resampling.LANCZOS), color),
-                master=self,
-            )
-            self._status_signature = signature
-        self.itemconfig(self._status_icon_id, image=self._status_photo, state="normal")
-
-    def set_completion_pulse(self, amount):
-        """Tint the existing circle while keeping its icon and layout fixed."""
-        amount = min(1.0, max(0.0, float(amount)))
-        if amount != self._pulse_amount:
-            self._pulse_amount = amount
-            self._apply_aidas_theme()
-
-    def update_state(self, fill_color, text_color, text):
-        self._fill_color_ref = fill_color
-        self._text_color_ref = text_color
-        self._state_text = text
-        self._apply_aidas_theme()
-
-    def _apply_aidas_theme(self) -> None:
-        """Refresh native canvas colors without changing workflow progress."""
-
-        f_color = _resolve_color(self.master, self._fill_color_ref)
-        t_color = _resolve_color(self.master, self._text_color_ref)
-        amount = self.__dict__.get("_pulse_amount", 0.0)
-        if amount:
-            channels = self.winfo_rgb(f_color)
-            # Pulse away from the foreground to retain readable contrast.
-            target = 0 if sum(self.winfo_rgb(t_color)) > 3 * 32767 else 65535
-            f_color = "#" + "".join(
-                f"{round((value + (target - value) * amount) / 257):02x}"
-                for value in channels
-            )
-        background = _resolve_color(self.master, self.bg_color_ref) if self.bg_color_ref else None
-        signature = (background, f_color, t_color, self._state_text)
-        previous = self.__dict__.get("_rendered_state")
-        if signature == previous:
-            return
-        if self.bg_color_ref and (previous is None or background != previous[0]):
-            self.configure(bg=background)
-        if previous is None or f_color != previous[1]:
-            self.itemconfig(self.oval_id, fill=f_color, outline=f_color)
-        if previous is None or signature[2:] != previous[2:]:
-            self.itemconfig(
-                self.text_id, fill=t_color, text=self._state_text,
-                state="hidden" if self._state_text in ("\u2713", "\u00d7") else "normal",
-            )
-            self._sync_status_icon(t_color)
-        self._rendered_state = signature
-
-    def destroy(self):
-        super().destroy()
-        self._status_photo = None
-
-
-class WorkflowProgressStrip(ctk.CTkFrame):
-    """Show completed workflow milestones independently of tab selection."""
-
-    COMPLETION_PULSE_DURATION_MS = 240
-
-    # Pre Analysis is optional. Only the five numbered steps earn badges.
-    DEFAULT_STEPS = WorkflowHeader.DEFAULT_STEPS[1:]
-
-    def __init__(
-        self,
-        master,
-        *,
-        step_labels: Sequence[str] | None = None,
-        height: int = 40,
-    ) -> None:
-        super().__init__(
-            master,
-            height=height,
-            corner_radius=0,
-            border_width=0,
-            fg_color=COLOR_PAIRS["primary_soft"],
-        )
-        self.pack_propagate(False)
-        self.grid_propagate(False)
-        self._step_labels = tuple(step_labels or self.DEFAULT_STEPS)
-        self._workflow_state = None
-        self._completion_animation_job = None
-        self._completion_animation_circle = None
-        self._completion_animation_generation = 0
-
-        self.center_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.center_frame.place(relx=0.5, rely=0.5, anchor="center")
-
-        self.circles_frame = ctk.CTkFrame(self.center_frame, fg_color="transparent")
-        self.circles_frame.pack(side="left", padx=(0, 15))
-        
-        self.circles = []
-        for i in range(len(self._step_labels)):
-            circle = ProgressCircle(
-                self.circles_frame,
-                size=24,
-                text=str(i + 1),
-                bg_color=COLOR_PAIRS["primary_soft"],
-            )
-            circle.pack(side="left", padx=4)
-            self.circles.append(circle)
-
-        self.workflow_progress_label = ctk.CTkLabel(
-            self.center_frame,
-            text="",
-            width=340,
-            anchor="w",
-            text_color=COLOR_PAIRS["text"],
-            font=ctk.CTkFont(
-                family=TYPOGRAPHY.family,
-                size=TYPOGRAPHY.body_size + 2,
-                weight=TYPOGRAPHY.bold_weight,
-            ),
-        )
-        self.workflow_progress_label.pack(side="left", padx=(10, 0))
-
-    def set_completed_steps(self, completed_steps: int) -> None:
-        """Compatibility helper for callers with a contiguous completion count."""
-        total = max(1, len(self._step_labels))
-        count = min(total, max(0, int(completed_steps)))
-        self.set_workflow_state(set(range(count)), min(count, total - 1))
-
-    def set_workflow_state(self, completed_steps, active_index=0, cancelled_step=None) -> None:
-        """Render independent step completion, the active page and cancellation."""
-        total = max(1, len(self._step_labels))
-        completed = {index for index in completed_steps if 0 <= index < total}
-        active_index = min(total - 1, max(-1, int(active_index)))
-        state = (frozenset(completed), active_index, cancelled_step)
-        if state == self._workflow_state:
-            return
-        self._cancel_completion_animation()
-        self._workflow_state = state
-        for index, circle in enumerate(self.circles):
-            if index == cancelled_step:
-                circle.update_state(fill_color=COLOR_PAIRS["danger"],
-                                    text_color=COLOR_PAIRS["on_primary"], text="\u00d7")
-            elif index in completed:
-                circle.update_state(fill_color=COLOR_PAIRS["success"],
-                                    text_color=COLOR_PAIRS["on_primary"], text="\u2713")
-            elif index == active_index:
-                circle.update_state(fill_color=COLOR_PAIRS["primary"],
-                                    text_color=COLOR_PAIRS["on_primary"], text=str(index + 1))
-            else:
-                circle.update_state(fill_color=COLOR_PAIRS["surface_subtle"],
-                                    text_color=COLOR_PAIRS["muted_text"], text=str(index + 1))
-        if active_index == -1:
-            label = "Pre Analysis  ·  E2E to SDB"
-        elif len(completed) == total:
-            label = f"Workflow complete: {total} of {total} steps"
-        else:
-            name = self._step_labels[active_index].split("  ", 1)[-1]
-            label = f"Step {active_index + 1} of {total}: {name}"
-            if active_index == cancelled_step:
-                label += " \u2014 Cancelled"
-        self.workflow_progress_label.configure(text=label)
-
-    def _cancel_completion_animation(self):
-        self._completion_animation_generation += 1
-        if self._completion_animation_job is not None:
-            try:
-                self.after_cancel(self._completion_animation_job)
-            except tk.TclError:
-                pass
-            self._completion_animation_job = None
-        circle = self._completion_animation_circle
-        self._completion_animation_circle = None
-        if circle is not None:
-            try:
-                circle.set_completion_pulse(0)
-            except tk.TclError:
-                pass
-
-    def animate_completion(self, completed_index: int) -> None:
-        """Briefly pulse the completed badge without creating a glyph overlay."""
-
-        try:
-            index = int(completed_index)
-        except (TypeError, ValueError):
-            return
-        if index < 0 or index >= len(self.circles):
-            return
-        if self._workflow_state is None or index not in self._workflow_state[0]:
-            return
-        self._cancel_completion_animation()
-        circle = self.circles[index]
-        self._completion_animation_circle = circle
-        generation = self._completion_animation_generation
-        started = time.monotonic()
-
-        def render() -> None:
-            if generation != self._completion_animation_generation:
-                return
-            self._completion_animation_job = None
-            progress = min(1.0, (time.monotonic() - started) * 1000 / self.COMPLETION_PULSE_DURATION_MS)
-            if progress >= 1:
-                circle.set_completion_pulse(0)
-                self._completion_animation_circle = None
-                return
-            circle.set_completion_pulse(0.16 * sin(pi * progress))
-            self._completion_animation_job = self.after(16, render)
-
-        render()
-
-    def destroy(self):
-        self._cancel_completion_animation()
-        super().destroy()
-
-    def select_step(self, index: int) -> None:
-        """Compatibility alias for callers that supply a zero-based step index."""
-
-        self.set_completed_steps(index)
-
-
 __all__ = [
     "AppButton",
     "AppSplitButton",
     "AppStatusBar",
+    "E2E_TAB_NAME",
+    "SDB_TAB_NAME",
     "ProgressCircle",
     "WorkflowHeader",
     "WorkflowNavigation",

@@ -19,7 +19,7 @@ from aidas.ui.components import AppButton
 from aidas.ui.measurement_tree import MeasurementDirectoryTree
 from aidas.ui.path_entry import bind_path_entry
 from aidas.ui.theme import COLOR_PAIRS, CONTROLS
-from aidas.utils.filesystem import existing_directory, normalize_path_input
+from aidas.utils.filesystem import normalize_path_input
 from aidas.utils.ui_layout import LAYOUT
 from aidas.utils.ui_utils import (
     SidebarStepFrame,
@@ -86,15 +86,6 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
         self._build_ui()
         self._update_run_button_state()
         self._refresh_directory_view()
-
-    @staticmethod
-    def _expanded_path(value: str | os.PathLike) -> Path:
-        """Use one canonical spelling for inputs, defaults, and workbook paths."""
-        return Path(normalize_path_input(value)).resolve()
-
-    @classmethod
-    def _existing_directory(cls, value: str | os.PathLike | None) -> Path | None:
-        return existing_directory(value)
 
     def _source_input_folder(self) -> str:
         source = self.source_step
@@ -283,17 +274,7 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
         )
         self.output_browse_button.pack(side="right")
 
-        footer = ttk.Frame(self.sidebar_shell, style="AIDaS.Sidebar.TFrame")
-        footer.pack(
-            side="bottom",
-            fill="x",
-            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
-            pady=(0, LAYOUT.space_sm),
-            before=self.sidebar,
-        )
-        ttk.Separator(footer, orient="horizontal").pack(
-            fill="x", pady=(LAYOUT.space_xs, 6),
-        )
+        footer = self.add_sidebar_footer()
         self.run_button_icon = load_compile_ctk_icon(
             self,
             size=CONTROLS.icon_size,
@@ -312,7 +293,7 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
             image=self.run_button_disabled_icon,
             compound="left",
         )
-        self.run_button.pack(fill="x", padx=2)
+        self.pack_footer_action(self.run_button)
 
         ttk.Label(
             self.content,
@@ -523,17 +504,7 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
         if path is None:
             return False
         self._pending_automatic_export = None
-        self._accepted_input_folder = str(path)
-        self.input_var.set(str(path))
-        current_output = self.output_var.get().strip()
-        previous_default = getattr(self, "_default_output_path", None)
-        custom_output = bool(
-            current_output and previous_default is not None
-            and self._expanded_path(current_output) != self._expanded_path(previous_default)
-        )
-        if not self._output_user_selected and not custom_output:
-            self._default_output_path = str(path / DEFAULT_OUTPUT_FILENAME)
-            self.output_var.set(self._default_output_path)
+        self._accept_compiler_folder(path, DEFAULT_OUTPUT_FILENAME)
         self.status_var.set(f"Ready to create an Excel file from measurements in {path}.")
         self._refresh_directory_view(force=True)
         return True
@@ -542,39 +513,13 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
         """Refresh this workspace without accepting a new workflow handoff."""
         self._refresh_directory_view()
 
-    def _browse_input(self) -> None:
-        initial_dir = (
-            self._existing_directory(self.input_var.get())
-            or self._existing_directory(self._accepted_input_folder)
-            or Path.home()
-        )
-        selected = filedialog.askdirectory(
-            title="Select a folder containing group and subject results",
-            initialdir=str(initial_dir),
-            parent=self,
-        )
-        if selected:
-            self.set_input_folder(selected)
-
     def _browse_output(self) -> None:
-        current_text = normalize_path_input(self.output_var.get())
-        current_path = self._expanded_path(current_text) if current_text else None
-        initial_dir = (
-            self._existing_directory(current_path.parent)
-            if current_path is not None
-            else None
-        )
-        if initial_dir is None:
-            initial_dir = self._existing_directory(self.input_var.get()) or Path.home()
+        initial_dir, initial_file = self._output_dialog_defaults(DEFAULT_OUTPUT_FILENAME)
         selected = filedialog.asksaveasfilename(
             title="Save Excel file as",
             defaultextension=".xlsx",
-            initialdir=str(initial_dir),
-            initialfile=(
-                current_path.name
-                if current_path is not None and current_path.name
-                else DEFAULT_OUTPUT_FILENAME
-            ),
+            initialdir=initial_dir,
+            initialfile=initial_file,
             filetypes=[("Excel workbook", "*.xlsx")],
             parent=self,
         )
@@ -584,43 +529,9 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
             self._refresh_directory_view()
 
     def _validated_paths(self) -> tuple[Path, Path] | None:
-        root_folder = self._existing_directory(self.input_var.get())
-        if root_folder is None:
-            messagebox.showerror(
-                "Missing folder",
-                "Choose an existing folder containing group and subject results.",
-                parent=self,
-            )
-            return None
-        output_text = normalize_path_input(self.output_var.get())
-        if not output_text:
-            messagebox.showerror(
-                "Missing output",
-                "Choose where to save the Excel file.",
-                parent=self,
-            )
-            return None
-        output_path = self._expanded_path(output_text)
-        if not output_path.suffix:
-            output_path = output_path.with_suffix(".xlsx")
-        elif output_path.suffix.lower() != ".xlsx":
-            messagebox.showerror(
-                "Invalid output",
-                "The Excel file must use the .xlsx file extension.",
-                parent=self,
-            )
-            return None
-        if not output_path.parent.is_dir():
-            messagebox.showerror(
-                "Invalid output folder",
-                "Choose an existing folder for the Excel file.",
-                parent=self,
-            )
-            return None
-        self._accepted_input_folder = str(root_folder)
-        self.input_var.set(str(root_folder))
-        self.output_var.set(str(output_path))
-        return root_folder, output_path
+        return self._validate_compiler_paths(
+            output_name="Excel file", short_name="Excel file",
+        )
 
     def _run_clicked(self) -> None:
         if (self._running or self.__dict__.get("_handling_completion", False)
@@ -735,17 +646,7 @@ class Step5Frame(CompilerPresentationMixin, SidebarStepFrame):
             self.run_button.state(["disabled"])
 
     def _set_running(self, running: bool) -> None:
-        self._running = bool(running)
-        state = "disabled" if running else "normal"
-        for control in (
-            self.input_entry,
-            self.input_browse_button,
-            self.include_fovea_checkbox,
-            self.output_entry,
-            self.output_browse_button,
-        ):
-            control.configure(state=state)
-        
+        super()._set_running(running)
         if running:
             self._clear_completion_notice()
             self.run_button.configure(

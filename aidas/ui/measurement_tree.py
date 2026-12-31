@@ -126,8 +126,12 @@ class MeasurementDirectoryTree(ttk.Frame):
             tk.Frame.configure(button, takefocus=focus_command)
             for child in button.winfo_children():
                 child.configure(takefocus=False)
+
+            def activate(_event, target=button):
+                target.invoke()
+                return "break"
+
             for sequence in ("<Return>", "<space>"):
-                activate = lambda _event, target=button: (target.invoke(), "break")[1]
                 tk.Misc.bind(button, sequence, activate, add="+")
                 button.bind(sequence, activate, add="+")
             self._toolbar_buttons[action] = button
@@ -341,8 +345,10 @@ class MeasurementDirectoryTree(ttk.Frame):
         self.canvas.yview_moveto(0)
         self._rebuild_rows()
 
-    def _display_children(self, node):
-        if not self.hide_other_files_var.get():
+    def _display_children(self, node, *, hide_other_files=None):
+        if hide_other_files is None:
+            hide_other_files = self.hide_other_files_var.get()
+        if not hide_other_files:
             return node.children
         if node.path != self._inventory.root.path and not node.excel_files:
             return ()
@@ -352,26 +358,40 @@ class MeasurementDirectoryTree(ttk.Frame):
             )
         return self._filtered_children[node.path]
 
+    def _update_summary(self, inventory, hide_other_files):
+        counts = [(inventory.workbooks, "recorded Step 4 result")]
+        outputs = inventory.root.excel_files - inventory.workbooks
+        if outputs:
+            counts.append((outputs, "compiled workbook"))
+        if not hide_other_files:
+            counts.extend(((inventory.thickness_files, "thickness table"), (inventory.fovea_files, "fovea file")))
+        summary = "   ·   ".join(f"{count} {label}{'' if count == 1 else 's'}" for count, label in counts)
+        # Writing to the variable also triggers a layout of the metadata panel.
+        if self.summary_var.get() != summary:
+            self.summary_var.set(summary)
+
     def _rebuild_rows(self):
         self._rows = []
         self._rows_revision += 1
         if self._inventory is not None:
-            inventory = self._inventory
-            counts = [(inventory.workbooks, "recorded Step 4 result")]
-            outputs = inventory.root.excel_files - inventory.workbooks
-            if outputs:
-                counts.append((outputs, "compiled workbook"))
-            if not self.hide_other_files_var.get():
-                counts.extend(((inventory.thickness_files, "thickness table"), (inventory.fovea_files, "fovea file")))
-            self.summary_var.set("   ·   ".join(f"{count} {label}{'' if count == 1 else 's'}" for count, label in counts))
+            hide_other_files = self.hide_other_files_var.get()
+            self._update_summary(self._inventory, hide_other_files)
             pending = [(self._inventory.root, 0, (), True)]
             while pending:
-                node, depth, ancestors, last = pending.pop()
-                self._rows.append((node, depth, ancestors, last))
-                if node.kind == "folder" and node.path not in self._closed:
-                    children = self._display_children(node)
-                    for index in range(len(children) - 1, -1, -1):
-                        pending.append((children[index], depth + 1, ancestors + (not last,), index == len(children) - 1))
+                row = pending.pop()
+                self._rows.append(row)
+                node, depth, ancestors, last = row
+                if node.kind != "folder" or node.path in self._closed:
+                    continue
+                children = self._display_children(node, hide_other_files=hide_other_files)
+                child_ancestors = ancestors + (not last,)
+                last_index = len(children) - 1
+                for index in range(last_index, -1, -1):
+                    pending.append((children[index], depth + 1, child_ancestors, index == last_index))
+        self._measure_rows()
+        self._resize()
+
+    def _measure_rows(self):
         # A folder toggle changes the visible rows, not their text. Keep the
         # Tcl font measurements for this inventory, with explicit font and
         # display-scaling invalidation so horizontal layout stays exact.
@@ -391,9 +411,12 @@ class MeasurementDirectoryTree(ttk.Frame):
                 self._name_widths[node.name] = self._name_font.measure(node.name)
             if node.detail not in self._detail_widths:
                 self._detail_widths[node.detail] = self._detail_font.measure(node.detail)
-        self._detail_x = max((70 + depth * self._indent + self._name_widths[node.name] + 40 for node, depth, _, _ in self._rows), default=450)
-        self._content_width = self._detail_x + max((self._detail_widths[node.detail] for node, _, _, _ in self._rows), default=280) + 24
-        self._resize()
+        self._detail_x = max(
+            (70 + depth * self._indent + self._name_widths[node.name] + 40 for node, depth, _, _ in self._rows),
+            default=450,
+        )
+        detail_width = max((self._detail_widths[node.detail] for node, _, _, _ in self._rows), default=280)
+        self._content_width = self._detail_x + detail_width + 24
 
     def _resize(self, _event=None):
         canvas_width = self.canvas.winfo_width()
@@ -480,6 +503,7 @@ class MeasurementDirectoryTree(ttk.Frame):
                                width=max(1, canvas.winfo_width() - 48),
                                fill=COLORS.muted_text, font=self._name_font)
             return
+        hide_other_files = self.hide_other_files_var.get()
         for index in range(first, last_visible):
             node, depth, ancestors, last = self._rows[index]
             top = 12 + index * height
@@ -495,15 +519,15 @@ class MeasurementDirectoryTree(ttk.Frame):
                 line_x = x - 13
                 canvas.create_line(line_x, top, line_x, mid if last else top + height, fill=COLORS.border_strong)
                 canvas.create_line(line_x, mid, x - 4, mid, fill=COLORS.border_strong)
-            color = COLORS.warning if node.kind == "folder" else COLORS.success if node.kind in ("measurements", "excel", "output") else COLORS.primary
             if node.kind == "other":
-                color = COLORS.muted_text
-                canvas.create_text(x + 6, mid, text="·", fill=color, font=self._name_font)
+                canvas.create_text(x + 6, mid, text="·", fill=COLORS.muted_text, font=self._name_font)
             elif node.kind == "folder":
-                canvas.create_polygon(x, mid - 6, x + 7, mid - 6, x + 10, mid - 3, x + 18, mid - 3, x + 18, mid + 8, x, mid + 8, fill=color, outline="")
-                if self._display_children(node):
+                canvas.create_polygon(x, mid - 6, x + 7, mid - 6, x + 10, mid - 3, x + 18, mid - 3,
+                                      x + 18, mid + 8, x, mid + 8, fill=COLORS.warning, outline="")
+                if self._display_children(node, hide_other_files=hide_other_files):
                     canvas.create_text(x - 12, mid, text="▸" if node.path in self._closed else "▾", fill=COLORS.muted_text, font=self._detail_font)
             else:
+                color = COLORS.success if node.kind in ("measurements", "excel", "output") else COLORS.primary
                 self._draw_file_icon(x, mid, node.kind, color, index)
             canvas.create_text(x + 28, mid, anchor="w", text=node.name, fill=COLORS.muted_text if node.kind == "other" else COLORS.text, font=self._name_font)
             canvas.create_text(self._detail_x, mid, anchor="w", text=node.detail, fill=COLORS.muted_text, font=self._detail_font)

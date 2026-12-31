@@ -1,9 +1,8 @@
-"""In-app tutorial for the five-stage AIDaS processing workflow."""
+"""In-app tutorial for optional E2E pre-analysis and the five analysis steps."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
 import math
 import tkinter as tk
 from typing import Callable
@@ -13,11 +12,18 @@ import customtkinter as ctk
 from aidas.core.display import work_area_bounds
 from aidas.ui.components import AppButton
 from aidas.ui.rendering import finish_deferred_rendering
-from aidas.ui.scrolling import DeferredScrollbar
+from aidas.ui.scrolling import DeferredScrollableFrame as _TutorialScrollableFrame
 from aidas.ui.theme import (
     COLOR_PAIRS,
     SHAPES,
     TYPOGRAPHY,
+)
+from aidas.ui.tutorial_content import (
+    OVERVIEW_CARDS,
+    TUTORIAL_PAGES,
+    StagePointGroups as StagePointGroups,
+    TutorialPage,
+    tutorial_page_index_for_step,
 )
 from aidas.ui.windowing import (
     centered_logical_geometry,
@@ -26,269 +32,6 @@ from aidas.ui.windowing import (
     synchronize_window_chrome,
 )
 from aidas.utils.ui_utils import apply_app_icon_to
-
-
-StagePointGroups = tuple[
-    tuple[str, ...],
-    tuple[str, ...],
-    tuple[str, ...],
-]
-
-
-@dataclass(frozen=True)
-class TutorialPage:
-    """One independently navigable page in the workflow tutorial."""
-
-    key: str
-    navigation_label: str
-    title: str
-    purpose: str
-    input_summary: str
-    function_summary: str
-    output_summary: str
-    completion_check: str
-    stage_points: StagePointGroups = ((), (), ())
-    tips: tuple[str, ...] = ()
-    step_index: int | None = None
-
-
-TUTORIAL_PAGES: tuple[TutorialPage, ...] = (
-    TutorialPage(
-        key="overview",
-        navigation_label="Workflow overview",
-        title="From raw OCT scans to ISez measurements",
-        purpose=(
-            "Use Pre Analysis to preview a Heidelberg E2E and convert one OCT scan to SDB. "
-            "If you already have SDB files, start at Step 1. "
-            "Each handoff opens the exact folders completed by the previous step, "
-            "while every stage can also scan a parent folder when work is resumed later."
-        ),
-        input_summary="Nested subject folders containing raw .sdb OCT scans",
-        function_summary="Crop, segment, flatten, analyze, then compile measurements",
-        output_summary="Analyze images, diagnostics, ROI stacks, and one compiled Excel workbook",
-        completion_check=(
-            "The workflow is complete when Step 5 has combined the selected Step 3 "
-            "and Step 4 measurements into rrMCPAR_ELMRPE_ONL.xlsx."
-        ),
-        tips=(
-            "In Pre Analysis, select a scan and choose Convert to SDB. Go to Step 1 turns green when the saved file is verified.",
-            "Use the green progress rows, completed lists, tab counters, and status bars to see what is ready at each stage.",
-            "The navigation on the left opens any tutorial page; the button below can take you directly to that app step.",
-        ),
-    ),
-    TutorialPage(
-        key="step1",
-        navigation_label="Step 1 - Load & Crop",
-        title="Step 1 - Load, resize, and crop raw OCT images",
-        purpose=(
-            "Step 1 decodes raw SDB data, lets you isolate the retinal region, and "
-            "normalizes the crop into the Analyze image used by segmentation."
-        ),
-        input_summary="A parent folder with one or more nested .sdb image folders",
-        function_summary="Decode raw pixels, select an ROI, and scale the crop",
-        output_summary="One folder-level two-slice 16-bit light.hdr and light.img pair",
-        completion_check=(
-            "Each folder you want to segment contains both light.hdr and light.img, "
-            "and its queue row is shown as completed."
-        ),
-        stage_points=(
-            (
-                "Select the parent directory; AIDaS discovers its nested .sdb image folders.",
-                "Choose a discovered folder and image. The first image previews automatically; enable Exclude saved cropped folders to show only unfinished work.",
-                "Verify Width, Height, Offset, and Little-endian. Height, Offset, and byte order reread the source; Width crops or pads the preview and becomes the decode width for the next image.",
-                "Define the ROI by dragging on the image or entering X, Y, Width, and Height; the crop menu offers Auto OCT Region and Whole Image.",
-            ),
-            (
-                "Choose Crop & Scale to create the Target view. AIDaS repeats the crop three times horizontally and once vertically; Undo returns to the editable Source view.",
-                "Choose Save to write or replace the current result, mark the queue row complete, and open the next SDB image automatically.",
-            ),
-            (
-                "Each processed folder receives a two-slice, 16-bit light.hdr and light.img Analyze pair.",
-                "Completed queue rows identify the folders that are ready for segmentation.",
-                "Go to Step 2 opens those completed folders in a preloaded review; confirm the selected rows and choose Run.",
-            ),
-        ),
-        tips=(
-            "If the preview looks shifted or noisy, recheck the byte offset, dimensions, and byte order before cropping.",
-            "Save is enabled only after Crop & Scale has produced a target image.",
-        ),
-        step_index=0,
-    ),
-    TutorialPage(
-        key="step2",
-        navigation_label="Step 2 - Segment",
-        title="Step 2 - Segment retinal boundaries",
-        purpose=(
-            "Step 2 identifies the six retinal layer boundaries and foveal center "
-            "required by flattening. AI generates the boundary traces for review. "
-            "Boundary editing is disabled by default; the foveal center remains adjustable."
-        ),
-        input_summary="Step 1 Light Analyze pairs, loaded from selected folders",
-        function_summary="Confirm the fovea, identify the image as temporal or nasal, and review six boundaries",
-        output_summary="Nasal and temporal folders containing 16-bit Light and 8-bit Light_MARKED pairs",
-        completion_check=(
-            "All six boundaries and the foveal line have been reviewed, the image side "
-            "is correct, and each nasal/temporal folder contains Light and Light_MARKED Analyze pairs."
-        ),
-        stage_points=(
-            (
-                "Use the Step 1 handoff or Select folders to segment, then review the discovered Light images and choose the ready rows.",
-                "Folders that already contain Light_MARKED are identified and skipped.",
-                "For each image, drag the foveal marker to the center, then choose Set Fovea.",
-                "Next identify the image as Temporal or Nasal. Both prompts are required; Exit cancels the batch.",
-            ),
-            (
-                "Use the boundary legend to match each layer to its color on the image. Boundary lines are locked by default; the foveal marker can still be adjusted.",
-                "For ImageJ-style editing, turn on Enable manual segmentation (Step 2) in Settings > Step 2: Segmentation. Select an incomplete boundary to draw; double-click to finish. Select a completed boundary to edit its handles. The arrow buttons revert or regenerate lines.",
-            ),
-            (
-                "Save or Save all commits the reviewed results; unsaved AI results and edits exist only in the open review tabs.",
-                "AIDaS creates nasal and temporal child folders with normalized two-slice, 2133-pixel-wide 16-bit Light and 8-bit Light_MARKED pairs, mirrored according to the selected image side.",
-                "Go to Step 3 preflights, saves, and hands the completed nasal and temporal folders to the R batch review.",
-            ),
-        ),
-        tips=(
-            "The lists track RNFL-Vitreous, GCL-RNFL, INL-IPL, ONL-OPL, ELM, and RPE.",
-            "Step 2 normalizes saved images to two slices and 2133 pixels wide so Step 3 receives consistent geometry.",
-        ),
-        step_index=1,
-    ),
-    TutorialPage(
-        key="step3",
-        navigation_label="Step 3 - Flatten",
-        title="Step 3 - Flatten the retina with the R workflow",
-        purpose=(
-            "Step 3 uses the fovea and boundary markers to sample perpendicular to "
-            "the RPE, align retinal profiles, flatten the volume, and create the layer-analysis outputs."
-        ),
-        input_summary="Matching 16-bit Light and 8-bit Light_MARKED Analyze pairs",
-        function_summary="Run the main and output R scripts, monitor progress, and review diagnostics",
-        output_summary="_flat_LIGHT.hdr/_flat_LIGHT.img, R workspaces, plots, profiles, and logs",
-        completion_check=(
-            "A successful R batch result preserves _thickness_vs_distance_from_fovea_LIGHT.txt "
-            "and saves its cleaned measurements in _thickness_vs_distance_from_fovea_LIGHT2.xlsx. "
-            "The previews should show a plausible "
-            "foveal vertex and tissue borders; every folder handed to Step 4 must also contain a "
-            "complete _flat_LIGHT Analyze pair."
-        ),
-        stage_points=(
-            (
-                "If required, run Set up R and packages; the workflow requires R 3.3.1 with the bundled AnalyzeFMRI and RNiftyReg dependencies.",
-                "Use the Step 2 handoff or Select folders to flatten.",
-                "AIDaS verifies matching readable 16-bit Light and 8-bit Light_MARKED pairs with identical slice, height, and width dimensions; folders with existing RData are locked and skipped.",
-                "Select ready folders, set Batch size, and choose Parallel or Sequential execution. R scripts run without an automatic timeout, and the core limit is shared with active Step 2 CPU work.",
-            ),
-            (
-                "Run selected folders and follow each folder’s progress and log. Stop terminates active R process trees and cancels queued folders; failed and cancelled folders remain identified.",
-                "Review temporal and nasal vertex and tissue-border images together in the results grid; click any image for a zoomed view, or use Load R results to reopen a completed folder.",
-            ),
-            (
-                "Each valid result contains a complete _flat_LIGHT.hdr and _flat_LIGHT.img Analyze pair.",
-                "The run also produces LIGHT R workspaces, diagnostic plots, profiles, logs, the original _thickness_vs_distance_from_fovea_LIGHT.txt, and the cleaned _thickness_vs_distance_from_fovea_LIGHT2.xlsx.",
-                "Go to Step 4 becomes available for valid flattened folders and transfers them to ROI analysis.",
-            ),
-        ),
-        tips=(
-            "The fovea marker value is 243 and the RPE marker value is 255; the technical diagram shown in the idle Step 3 workspace explains minimum marker coverage and depth geometry.",
-            "The selected R-script versions are managed in Settings; the Process panel starts setup, scanning, and result loading.",
-            "Optimized deeper layers is the default for both the main and output scripts. It preserves RPE, OLM, ONL/OPL, INL/IPL, and foveal calculations; the surface boundary remains an internal reference while GCL/RNFL processing is skipped. Select Original script or Optimized version in Settings to retain all six boundaries.",
-            "Deeper-layer outputs retain all 90 depth positions and eight thickness columns. Omitted superficial results are NA; zero-filled regions in normalized Analyze images are display placeholders, not measured brightness. Step 5's ELM-RPE columns remain available.",
-        ),
-        step_index=2,
-    ),
-    TutorialPage(
-        key="step4",
-        navigation_label="Step 4 - MCP/AR",
-        title="Step 4 - MCP/AR profile measurements",
-        purpose=(
-            "Step 4 measures the inner-segment ellipsoid zone across 20 peripheral "
-            "ROIs and one foveal ROI, then reproduces the lab's MATLAB/ImageJ-style outputs."
-        ),
-        input_summary="Completed Step 3 _flat_LIGHT Analyze pairs, using slice 0",
-        function_summary="Automatically detect or manually revise profile bounds for 21 ROIs and calculate shape measurements",
-        output_summary="ROI_to_move_stck.tif with measurements, MAX_Stack.tif, and rr_MCPAR.xlsx in each processed folder",
-        completion_check=(
-            "Every selected folder has finished saving and contains "
-            "ROI_to_move_stck.tif with its measurement record and MAX_Stack.tif. "
-            "New builds also save rr_MCPAR.xlsx in each processed folder, including nasal and temporal."
-        ),
-        stage_points=(
-            (
-                "Use the Step 3 handoff or Select folders for ROI; the scanner selects complete _flat_LIGHT pairs and locks folders whose final outputs already exist.",
-                "Open a folder tab; Step 4 analyzes slice 0 of the flattened stack.",
-                "Select one of 21 ROIs from the table or overview grid: 20 peripheral 120-column bands plus the foveal ROI.",
-                "Use Auto-detect ROIs 1-20 to propose Start positions in 70-90 and End positions in 90-110. ROI 21 has a different shape and always requires manual Start and End selection. Plot clicks snap within a fixed ±6-sample window by default. Check Disable automatic line positioning between the grid and bottom plot to keep the lines where you place them.",
-            ),
-            (
-                "For ROIs 1-20, automatic detection smooths each profile with a degree-2 Savitzky-Golay filter, finds two minima around an internal maximum, validates peak prominence and quadratic fit, and checks agreement across those ROIs. High-confidence results are accepted. ROI 21 and uncertain plots are marked Needs review. A shaded review tile can show an estimate, including a suitable End point up to six samples beyond the configured range. Double-click the tile to confirm or adjust the estimate. Tiles without a reliable estimate stay blank.",
-                "When automatic detection confirms a peripheral ROI, the enlarged MCP/AR editor opens automatically at ROI 1. Double-click a tile marked Needs review to open it directly. Check the suggested Start and End lines and adjust them if needed. For ROI 21 and other plots without suggestions, select both points on the profile. Confirm and Next saves the selection and opens the next numbered ROI. Confirm and Close saves the final plot and closes the editor.",
-            ),
-            (
-                "When every ROI in the current file is confirmed or excluded, Step 4 opens the next file that still needs review. It opens the matching temporal image first when available. When the last file is temporal and its foveola is confirmed, Build Stack starts automatically. You can also start the build manually. Confirm or exclude every plot marked for review to enable Build Stack.",
-                "The build saves ROI_to_move_stck.tif with its measurements, MAX_Stack.tif, and rr_MCPAR.xlsx in each processed folder. The workbook keeps each ROI in its original position and leaves excluded measurements blank. After saving, Go to next tab becomes available while folders remain. Go to Step 5 becomes available when all are complete. Select Restart this file for one open file or Restart plots to choose which files to restart.",
-                "After all stacks finish saving, Step 5 opens with the measurement root, output path, and folder tree prepared, then creates the final Excel workbook automatically after checking the folders. No extra confirmation is needed. Go to Step 5 also transfers the measurement folders.",
-            ),
-        ),
-        tips=(
-            "Every ROI starts included. Use Exclude in the ROI table or enlarged editor, or uncheck the tile's box, to leave its rrMCP/AR Excel cell blank. Use Include or check the tile again to restore its previous edits.",
-            "Double-click a plot to inspect its profile and available Major, Minor, Angle, Circ., AR, rrMCP/AR, and Solidity measurements. Use Previous and Next or the Left and Right arrow keys to browse all ROIs, including those that need review. Zoomed manual edits use the exact samples you select.",
-            "Use Apply changes to save corrections in a confirmed plot. Edits in the bottom profile can also confirm an ROI. Manual corrections are protected from late automatic detection results.",
-            "The folder scanner also accepts legacy Results.xlsx or Results_org.xlsx as the measurement workbook when deciding that earlier work is complete.",
-        ),
-        step_index=3,
-    ),
-    TutorialPage(
-        key="step5",
-        navigation_label="Step 5 - Create Excel File",
-        title="Step 5 - Create Excel File",
-        purpose=(
-            "Step 5 combines measurements produced throughout the workflow into "
-            "one Excel file for downstream review and analysis."
-        ),
-        input_summary="A group / subject / nasal or temporal folder tree containing Step 3 thickness tables and Step 4 ROI stacks",
-        function_summary="Combine rrMCP/AR and ELM-RPE measurements into an Excel file",
-        output_summary="rrMCPAR_ELMRPE_ONL.xlsx",
-        completion_check=(
-            "A completion message confirms the Excel file was saved, and the "
-            "selected output path contains the compiled workbook (rrMCPAR_ELMRPE_ONL.xlsx by default)."
-        ),
-        stage_points=(
-            (
-                "When all selected Step 4 stacks have finished saving, the handoff prepares the measurement folders, output path, and folder tree and starts compilation automatically after the folder scan. Each completed stack build triggers one export. Opening this workspace or browsing to another folder alone does not create an Excel file.",
-                "Review the Excel file path and choose a different .xlsx destination if needed.",
-                "Choose whether to include the fovea RPEtoOLM row in the ELM-RPE sheet.",
-                "Use Create Excel File to rerun compilation after changing the paths or options, or to compile an existing folder of measurements selected through Browse.",
-            ),
-            (
-                "AIDaS reads current measurements from ROI_to_move_stck.tif and accepts compatible legacy workbooks, then reads the Step 3 ELM-RPE exports from cleaned LIGHT2 Excel tables. Original LIGHT text exports stay unchanged. The nasal/temporal parent folder supplies the full subject ID. Its parent folder supplies the group name, including custom names or LE and RE. Folders without Step 4 measurements are ignored.",
-                "Explore the Folder contents canvas to see recorded Step 4 results. Hide other files is checked by default; uncheck it to also see thickness tables, fovea measurements, and other image stacks. Expand or collapse folders and use Refresh to read changes. Files outside nasal/temporal folders are visible with an explanation. Inputs stay locked while the Excel file is being created.",
-            ),
-            (
-                "AIDaS creates the rrMCP-AR, ELM-RPE, and Extraction_log worksheets.",
-                "The Excel file is saved at the selected output path.",
-                "A completion message confirms that the five-step workflow is finished. The saved workbook appears in the folder tree when it is inside the selected directory.",
-            ),
-        ),
-        tips=(
-            "Select a common parent to include every group. Each group gets ID, Row, Nasal, and Temporal columns on each measurement sheet. Row numbers restart at 1 for each subject. rrMCP-AR retains every saved ROI, including the fovea ROI; the fovea checkbox controls only the additional ELM-RPE thickness row.",
-            "AIDaS reads measurements stored with current ROI stacks and continues to accept recognized legacy workbooks.",
-        ),
-        step_index=4,
-    ),
-)
-
-
-def tutorial_page_index_for_step(step_index: int) -> int:
-    """Return the tutorial page associated with a zero-based workflow step."""
-
-    try:
-        step_index = int(step_index)
-    except (TypeError, ValueError):
-        return 0
-    for page_index, page in enumerate(TUTORIAL_PAGES):
-        if page.step_index == step_index:
-            return page_index
-    return 0
 
 
 class _TextMeasurements:
@@ -329,41 +72,10 @@ class _TextMeasurements:
 
 
 class _WorkflowOverviewMap(ctk.CTkFrame):
-    """Static responsive map of the five AIDaS workflow steps."""
+    """Static responsive map of the AIDaS workflow starting at Step 0."""
 
     TWO_COLUMN_BREAKPOINT = 480
-    STEP_CARDS = (
-        (
-            "Load & Crop",
-            "Decode raw .sdb scans and create the light.hdr/light.img Analyze pair.",
-            "primary",
-            "primary_soft",
-        ),
-        (
-            "Segment",
-            "Place the fovea and six boundaries, then save nasal and temporal Light_MARKED.",
-            "warning",
-            "warning_soft",
-        ),
-        (
-            "Flatten",
-            "Run the R scripts and diagnostics to generate the _flat_LIGHT Analyze pair.",
-            "accent",
-            "accent_soft",
-        ),
-        (
-            "MCP/AR",
-            "Measure 21 ROIs and build the TIFF stacks and Excel measurements.",
-            "success",
-            "success_soft",
-        ),
-        (
-            "Create Excel File",
-            "Combine rrMCP/AR and ELM-RPE measurements into one workbook.",
-            "primary",
-            "primary_soft",
-        ),
-    )
+    STEP_CARDS = OVERVIEW_CARDS
 
     def __init__(self, master, *, available_width: int = 650) -> None:
         super().__init__(
@@ -381,10 +93,7 @@ class _WorkflowOverviewMap(ctk.CTkFrame):
         self.card_host = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
         self.card_host.grid(row=0, column=0, sticky="ew", padx=10, pady=10)
 
-        for step_index, (title, summary, strong_color, soft_color) in enumerate(
-            self.STEP_CARDS,
-            start=1,
-        ):
+        for step_index, (title, summary, strong_color, soft_color) in enumerate(self.STEP_CARDS):
             card = ctk.CTkFrame(
                 self.card_host,
                 width=1,
@@ -453,49 +162,22 @@ class _WorkflowOverviewMap(ctk.CTkFrame):
             return
         self._available_width = logical_width
         layout = "grid" if logical_width >= self.TWO_COLUMN_BREAKPOINT else "vertical"
+        columns = 2 if layout == "grid" else 1
         if layout != self._layout:
             for card in self._cards:
                 card.grid_forget()
             for column in range(2):
                 self.card_host.grid_columnconfigure(
                     column,
-                    weight=0,
+                    weight=1 if column < columns else 0,
                     minsize=0,
-                    uniform="",
+                    uniform="overview_step" if columns == 2 else "",
                 )
-            if layout == "grid":
-                for index, card in enumerate(self._cards):
-                    row, column = divmod(index, 2)
-                    card.grid(
-                        row=row,
-                        column=column,
-                        sticky="nsew",
-                        padx=3,
-                        pady=3,
-                    )
-                self.card_host.grid_columnconfigure(
-                    0,
-                    weight=1,
-                    uniform="overview_step",
-                )
-                self.card_host.grid_columnconfigure(
-                    1,
-                    weight=1,
-                    uniform="overview_step",
-                )
-            else:
-                for index, card in enumerate(self._cards):
-                    card.grid(
-                        row=index,
-                        column=0,
-                        sticky="nsew",
-                        padx=3,
-                        pady=3,
-                    )
-                self.card_host.grid_columnconfigure(0, weight=1)
+            for index, card in enumerate(self._cards):
+                row, column = divmod(index, columns)
+                card.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
             self._layout = layout
 
-        columns = 2 if layout == "grid" else 1
         card_width = max(110, (logical_width - 34) // columns)
         wraplength = max(90, card_width - 20)
         for label in self._summary_labels:
@@ -657,9 +339,7 @@ class _WorkflowPipeline(ctk.CTkFrame):
         pages = TUTORIAL_PAGES[1:]
         summary_height = self._copy_height(
             self.summary,
-            [copy for page in pages for copy in (
-                page.input_summary, page.function_summary, page.output_summary,
-            )] + ["Tips & technical details"],
+            [copy for page in pages for copy in page.summaries] + ["Tips & technical details"],
             max(100, width - 8),
             measurements=self._text_measurements,
         )
@@ -694,25 +374,6 @@ class _WorkflowPipeline(ctk.CTkFrame):
     @staticmethod
     def stop() -> None:
         """No animation timers or theme-event handlers to tear down."""
-
-
-class _TutorialScrollableFrame(ctk.CTkScrollableFrame):
-    """Retain native scrolling while deferring redundant scrollbar paints."""
-
-    def __init__(self, master, **kwargs):
-        super().__init__(master, **kwargs)
-        previous = self._scrollbar
-        values = previous.get()
-        options = {name: previous.cget(name) for name in (
-            "width", "height", "corner_radius", "border_spacing", "minimum_pixel_length",
-            "bg_color", "fg_color", "button_color", "button_hover_color", "hover", "command", "orientation",
-        )}
-        self._scrollbar = DeferredScrollbar(self._parent_frame, **options)
-        previous.destroy()
-        self._create_grid()
-        axis = "xscrollcommand" if self._orientation == "horizontal" else "yscrollcommand"
-        self._parent_canvas.configure(**{axis: self._scrollbar.set})
-        self._scrollbar.set(*values)
 
 
 class TutorialDialog(ctk.CTkToplevel):
@@ -914,31 +575,20 @@ class TutorialDialog(ctk.CTkToplevel):
         )
         self.content_scroll.grid(row=1, column=1, sticky="nsew", padx=(0, 18), pady=(0, 8))
         self.content_scroll.grid_columnconfigure(0, weight=1)
-        self.content_scroll._parent_canvas.configure(
+        self.content_scroll.viewport.configure(
             yscrollcommand=self._update_content_scrollbar,
         )
-        # Reserve the scrollbar's width even while it is hidden. Switching
-        # sections must not change wrapping and trigger another full layout.
-        self._scrollbar_gutter = ctk.CTkFrame(
-            self.content_scroll._parent_frame,
-            width=self.content_scroll._scrollbar.cget("width"),
-            height=1, fg_color="transparent", corner_radius=0,
-        )
-        self._scrollbar_gutter.grid(
-            row=1, column=1, sticky="ns",
-            padx=(0, self.content_scroll._border_width + 1),
-        )
-        self._scrollbar_gutter.lower(self.content_scroll._scrollbar)
-        self.content_scroll._scrollbar.grid_remove()
+        self.content_scroll.reserve_vertical_scrollbar_space()
+        self.content_scroll.scrollbar.grid_remove()
         # CTkScrollableFrame's outer widget is wider than its real canvas
         # viewport.  Track the viewport itself so wrapped copy and the
         # responsive pipeline cannot request hidden horizontal overflow.
-        self.content_scroll._parent_canvas.bind(
+        self.content_scroll.viewport.bind(
             "<Configure>",
             self._on_content_resize,
             add="+",
         )
-        self.content_scroll._parent_canvas.bind(
+        self.content_scroll.viewport.bind(
             "<Configure>",
             self._schedule_scrollbar_sync,
             add="+",
@@ -1075,7 +725,7 @@ class TutorialDialog(ctk.CTkToplevel):
     def _update_content_scrollbar(self, start, end) -> None:
         """Update the thumb without flushing partially updated section layouts."""
 
-        scrollbar = self.content_scroll._scrollbar
+        scrollbar = self.content_scroll.scrollbar
         fractions = float(start), float(end)
         if scrollbar.get() == fractions:
             return
@@ -1104,7 +754,7 @@ class TutorialDialog(ctk.CTkToplevel):
     def _on_section_changed(self, _event=None) -> None:
         """Start each selected section at its first instruction."""
 
-        canvas = self.content_scroll._parent_canvas
+        canvas = self.content_scroll.viewport
         if canvas.yview()[0] > 0:
             canvas.yview_moveto(0)
         self._schedule_scrollbar_sync()
@@ -1116,8 +766,8 @@ class TutorialDialog(ctk.CTkToplevel):
         if getattr(self, "_closing", False):
             return
         try:
-            canvas = self.content_scroll._parent_canvas
-            scrollbar = self.content_scroll._scrollbar
+            canvas = self.content_scroll.viewport
+            scrollbar = self.content_scroll.scrollbar
             bounds = canvas.bbox("all")
             content_height = 0 if bounds is None else max(0, bounds[3] - bounds[1])
             viewport_height = max(1, int(canvas.winfo_height()))
@@ -1226,11 +876,7 @@ class TutorialDialog(ctk.CTkToplevel):
         else:
             visualizer = _WorkflowPipeline(
                 parent,
-                (
-                    page.input_summary,
-                    page.function_summary,
-                    page.output_summary,
-                ),
+                page.summaries,
                 page.stage_points,
                 page.completion_check,
                 page.tips,
@@ -1250,11 +896,7 @@ class TutorialDialog(ctk.CTkToplevel):
         visualizer = getattr(self, "_flow_visualizer", None)
         if page.key != "overview" and isinstance(visualizer, _WorkflowPipeline):
             reused = visualizer.replace_content(
-                (
-                    page.input_summary,
-                    page.function_summary,
-                    page.output_summary,
-                ),
+                page.summaries,
                 page.stage_points,
                 page.completion_check,
                 page.tips,
@@ -1265,7 +907,7 @@ class TutorialDialog(ctk.CTkToplevel):
                 return
 
         # Keep both layouts alive. Going through the overview must not destroy
-        # and reconstruct the shared template for the five workflow steps.
+        # and reconstruct the shared template for the workflow steps.
         panels = self.__dict__.setdefault("_page_panels", {})
         kind = "overview" if page.key == "overview" else "step"
         for panel, _visualizer in panels.values():
@@ -1291,7 +933,7 @@ class TutorialDialog(ctk.CTkToplevel):
         if kind not in panels:
             panel = ctk.CTkFrame(self.page_host, fg_color="transparent")
             if kind == "overview":
-                self._section_title(panel, "Five-step workflow", pady=(12, 5))
+                self._section_title(panel, "Workflow steps", pady=(12, 5))
                 self._render_flow(panel, page)
                 self._render_overview_context(panel, page)
             else:
@@ -1303,7 +945,7 @@ class TutorialDialog(ctk.CTkToplevel):
             visualizer.set_available_width(max(220, self._content_viewport_width - 24))
             if kind == "step":
                 visualizer.replace_content(
-                    (page.input_summary, page.function_summary, page.output_summary),
+                    page.summaries,
                     page.stage_points, page.completion_check, page.tips,
                 )
         panels[kind][0].pack(fill="x")
@@ -1350,13 +992,13 @@ class TutorialDialog(ctk.CTkToplevel):
             self.open_step_button.grid()
 
         try:
-            self.content_scroll._parent_canvas.yview_moveto(0)
+            self.content_scroll.viewport.yview_moveto(0)
         except (AttributeError, tk.TclError):
             pass
         self._schedule_scrollbar_sync()
 
     def show_step(self, step_index: int) -> None:
-        """Open the page matching a zero-based workflow step."""
+        """Open the page for the active workflow tab, including pre-analysis."""
 
         self.show_page(tutorial_page_index_for_step(step_index))
 
@@ -1425,28 +1067,15 @@ class TutorialDialog(ctk.CTkToplevel):
         self._closing = True
         self._stop_flow_visualizer()
         callback = self._on_close_callback
-        activation_id = getattr(self, "_modal_activation_after_id", None)
-        self._modal_activation_after_id = None
-        scrollbar_sync_id = getattr(self, "_scrollbar_sync_after_id", None)
-        self._scrollbar_sync_after_id = None
-        resize_id = getattr(self, "_content_resize_after_id", None)
-        self._content_resize_after_id = None
         self._pending_content_width = None
-        if activation_id is not None:
-            try:
-                self.after_cancel(activation_id)
-            except tk.TclError:
-                pass
-        if scrollbar_sync_id is not None:
-            try:
-                self.after_cancel(scrollbar_sync_id)
-            except tk.TclError:
-                pass
-        if resize_id is not None:
-            try:
-                self.after_cancel(resize_id)
-            except tk.TclError:
-                pass
+        for name in ("_modal_activation_after_id", "_scrollbar_sync_after_id", "_content_resize_after_id"):
+            job = getattr(self, name, None)
+            setattr(self, name, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
         try:
             try:
                 self.grab_release()

@@ -72,6 +72,26 @@ class UITabModelTests(unittest.TestCase):
         self.assertIs(model.pages[model.resolve(first_id)], first)
         self.assertIs(model.pages[model.resolve(second)], second)
 
+    def test_stable_ids_resolve_without_scanning_other_pages(self):
+        class IndexedPages(dict):
+            def items(self):
+                raise AssertionError("Resolving a known page ID scanned every tab")
+
+        model = _TabModel()
+        first_id = model.add(_Page(".tabs.first"), "First")
+        second = _Page(".tabs.second")
+        second_id = model.add(second, "Second")
+        with mock.patch.object(model, "pages", IndexedPages(model.pages)):
+            self.assertEqual(model.resolve(second_id), second_id)
+
+        self.assertEqual(model.resolve(second), second_id)
+        self.assertEqual(model.resolve(1), second_id)
+        self.assertEqual(model.resolve("0"), first_id)
+        self.assertEqual(model.resolve("current"), first_id)
+        model.forget(second_id)
+        with self.assertRaises(KeyError):
+            model.resolve(second_id)
+
     def test_forgetting_inactive_page_preserves_current_selection(self):
         model = _TabModel()
         first = _Page(".tabs.page1")

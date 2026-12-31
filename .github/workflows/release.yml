@@ -49,6 +49,14 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      - name: Lint shared UI, workflow steps, and tests
+        if: env.RELEASE_TAG == ''
+        shell: pwsh
+        run: |
+          python -m pip install ruff==0.12.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m ruff check --isolated --target-version py311 aidas/ui aidas/steps tests/ui tests/steps
+
       - name: Install build dependencies
         shell: pwsh
         run: |

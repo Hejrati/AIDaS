@@ -161,15 +161,15 @@ class Step2ResultLifecycleTests(unittest.TestCase):
 
     def test_save_and_handoff_actions_are_in_a_fixed_sidebar_footer(self):
         source = inspect.getsource(Step2Frame._build_controls)
-        footer_start = source.index("self.step_actions_footer = ttk.Frame")
-        actions_start = source.index("saved_buttons = ttk.Frame", footer_start)
+        actions_start = source.index("self.step_actions_footer = self.add_sidebar_footer()")
         actions_end = source.index("# help_section", actions_start)
-        footer_source = source[footer_start:actions_start]
+        footer_source = inspect.getsource(Step2Frame.add_sidebar_footer)
         actions_source = source[actions_start:actions_end]
 
         self.assertIn("self.sidebar_shell,", footer_source)
         self.assertIn("before=self.sidebar", footer_source)
-        self.assertIn("self.step_actions_footer,", actions_source)
+        self.assertEqual(actions_source.count("self.step_actions_footer,"), 2)
+        self.assertIn("self.pack_footer_action(self.continue_to_step3_button)", actions_source)
         self.assertNotIn("ttk.Frame(segmentation)", actions_source)
 
     def test_sidebar_omits_legacy_manual_orientation_controls(self):
@@ -230,6 +230,35 @@ class Step2ResultLifecycleTests(unittest.TestCase):
         frame._set_segmentation_running(False)
         self.assertFalse(frame.batch_ai_button.is_disabled())
         self.assertEqual(frame.batch_ai_button.option_state, "normal")
+
+    def test_segmentation_reaches_nested_actions_and_restores_editing_constraints(self):
+        frame = Step2Frame.__new__(Step2Frame)
+        frame.image_data = object()
+        frame._drawing_locked = True
+        frame._sync_boundary_canvas_state = mock.Mock()
+        frame._update_boundary_action_buttons = mock.Mock()
+        frame.fovea_stepper = _ControlStub()
+        frame.saved_button = _ControlStub()
+        frame.continue_to_step3_button = _ControlStub()
+        for button in (frame.fovea_stepper, frame.saved_button, frame.continue_to_step3_button):
+            button.winfo_children = lambda: ()
+
+        def container(*children):
+            widget = mock.Mock(spec=["winfo_children"])
+            widget.winfo_children.return_value = children
+            return widget
+
+        frame.fovea_frame = container(frame.fovea_stepper)
+        frame.step_actions_footer = container(container(frame.saved_button), frame.continue_to_step3_button)
+        frame._set_segmentation_running(True)
+        self.assertEqual(frame.saved_button.state_value, "disabled")
+        self.assertEqual(frame.continue_to_step3_button.state_value, "disabled")
+        self.assertEqual(frame.fovea_stepper.state_value, "disabled")
+
+        frame._set_segmentation_running(False)
+        self.assertEqual(frame.saved_button.state_value, "normal")
+        self.assertEqual(frame.continue_to_step3_button.state_value, "normal")
+        self.assertEqual(frame.fovea_stepper.state_value, "disabled")
 
     def test_fovea_exit_lock_uses_the_reversible_button_state_api(self):
         source = inspect.getsource(Step2Frame._collect_folder_fovea_lines)

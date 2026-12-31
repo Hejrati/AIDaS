@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from aidas import __version__
+from aidas.utils.cloud_storage import is_cloud_path
 
 
 METADATA_NAME = ".aidas-crop.json"
@@ -49,6 +50,15 @@ class CropRecord:
                 self.image_sha256, self.header_sha256)
 
 
+@dataclass(frozen=True, kw_only=True)
+class LegacyCropRecord(CropRecord):
+    """An in-memory verification only. Never published as a saved crop record."""
+
+    version: str = "legacy"
+    scan_index: int
+    header: bytes = field(repr=False)
+
+
 def stage_crop_record(folder, source, expected_digest, *, source_in_parent=False) -> CropRecord:
     """Write a record in the staging directory before publishing any outputs."""
     directory = Path(folder)
@@ -74,11 +84,67 @@ def _individual_folder(directory):
     return re.fullmatch(r".+\.sdb\.crop(?:-\d+)?", directory.name, re.IGNORECASE) is not None
 
 
+def _verify_legacy_crop(directory: Path, *, allow_parent: bool) -> LegacyCropRecord | None:
+    image = directory / "light.img"
+    header = directory / "light.hdr"
+    if not (image.is_file() and header.is_file()):
+        return None
+    from aidas.utils.legacy_crop import matching_scans, read_legacy_light
+
+    in_parent = allow_parent and _individual_folder(directory)
+    if in_parent:
+        name = re.sub(r"\.crop(?:-\d+)?$", "", directory.name, flags=re.IGNORECASE)
+        sources = [directory.parent / name]
+    else:
+        sources = [p for p in directory.iterdir() if p.suffix.lower() == ".sdb" and p.is_file()]
+    # A folder scan can reach this check before opening an individual SDB.
+    # Never download an offline source or guess which of several sources owns the crop.
+    if not sources or any(is_cloud_path(p) for p in (image, header, *sources)):
+        return None
+
+    header_bytes, image_bytes, rectangles = read_legacy_light(directory)
+    match = None
+    for source in sources:
+        before = source.stat()
+        try:
+            indices = list(matching_scans(source, rectangles))
+        except ValueError:
+            # A malformed SDB cannot be the verified source of this crop.
+            continue
+        if not indices:
+            continue
+        if len(indices) != 1 or match is not None:
+            # Do not guess which source or scan owns a shared Light pair.
+            return None
+        match = source, before, indices[0]
+    if match is None:
+        return None
+    source, before, index = match
+    record = LegacyCropRecord(
+        source.name, file_sha256(source), hashlib.sha256(image_bytes).hexdigest(),
+        hashlib.sha256(header_bytes).hexdigest(), source_in_parent=in_parent,
+        scan_index=index, header=header_bytes,
+    )
+    after = source.stat()
+    if ((before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns)
+            or file_sha256(image) != record.image_sha256 or file_sha256(header) != record.header_sha256
+            or os.path.lexists(directory / METADATA_NAME)):
+        return None
+    return record
+
+
 def verified_crop(folder, *, allow_parent=False) -> CropRecord | None:
-    """Return only a complete, matching record. Never infer ownership from a pair."""
+    """Verify stored fingerprints first. Only a missing record permits pixel matching."""
     directory = Path(folder)
+    metadata = directory / METADATA_NAME
     try:
-        with (directory / METADATA_NAME).open("rb") as stream:
+        try:
+            metadata.lstat()
+        except FileNotFoundError:
+            return _verify_legacy_crop(directory, allow_parent=allow_parent)
+        if not metadata.is_file() or is_cloud_path(metadata):
+            return None
+        with metadata.open("rb") as stream:
             payload = stream.read(8193)
         if len(payload) > 8192:
             return None
@@ -99,11 +165,18 @@ def verified_crop(folder, *, allow_parent=False) -> CropRecord | None:
                     and directory.name.lower().startswith(name.lower() + ".crop")):
                 return None
             source_dir = directory.parent
-        if (file_sha256(source_dir / name) == record.source_sha256
-                and file_sha256(directory / "light.hdr") == record.header_sha256
-                and file_sha256(directory / "light.img") == record.image_sha256):
+        source = source_dir / name
+        header = directory / "light.hdr"
+        image = directory / "light.img"
+        if not (source.is_file() and header.is_file() and image.is_file()):
+            return None
+        if any(is_cloud_path(p) for p in (source, header, image)):
+            return None
+        if (file_sha256(source) == record.source_sha256
+                and file_sha256(header) == record.header_sha256
+                and file_sha256(image) == record.image_sha256):
             return record
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError, MemoryError):
         pass
     return None
 

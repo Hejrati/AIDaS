@@ -36,6 +36,8 @@ from aidas.ui.classic import build_classic_application_menu
 from aidas.ui.components import (
     AppButton,
     AppStatusBar,
+    E2E_TAB_NAME,
+    SDB_TAB_NAME,
     WorkflowHeader,
     WorkflowProgressStrip,
 )
@@ -624,18 +626,18 @@ class AIDaSApp(ctk.CTk):
         self.pre_analysis = PreAnalysisFrame(
             self.notebook,
             preferences=self.preferences,
-            on_open_sdb=self._open_converted_sdb,
+            on_open_sdb=self._open_sdb_in_step1,
         )
-        self.notebook.add(self.pre_analysis, text="  Pre Analysis  ")
+        self.notebook.add(self.pre_analysis, text=f"  {E2E_TAB_NAME}  ")
 
-        self._set_splash_progress(66, "Preparing Step 1 - Load, Resize & Crop...")
+        self._set_splash_progress(66, f"Preparing Step 1 - {SDB_TAB_NAME}...")
         self.step1 = Step1Frame(
             self.notebook,
             preferences=self.preferences,
             on_processed_image=self._on_step1_processed_image,
             on_batch_segment_folders=self._on_step1_batch_segment_folders,
         )
-        self.notebook.add(self.step1, text="  Step 1 — Load, Resize & Crop  ")
+        self.notebook.add(self.step1, text=f"  Step 1 — {SDB_TAB_NAME}  ")
 
         self._set_splash_progress(74, "Preparing Step 2 - Segment...")
         self.step2 = Step2Frame(
@@ -1384,7 +1386,7 @@ class AIDaSApp(ctk.CTk):
         try:
             tab = int(index) + 1
             notebook.select(tab)
-            record_event("workflow_step", f"Selected Step {tab}" if tab else "Selected Pre Analysis")
+            record_event("workflow_step", f"Selected Step {tab}" if tab else f"Selected {E2E_TAB_NAME}")
         except (tk.TclError, TypeError, ValueError):
             return
 
@@ -1542,10 +1544,10 @@ class AIDaSApp(ctk.CTk):
         self.notebook.select(self.step1)
         self.step1._browse_sdb_dir()
 
-    def _open_converted_sdb(self, path: Path) -> None:
-        """Use Step 1's ordinary warnings and discard checks for the exact export."""
+    def _open_sdb_in_step1(self, path: Path) -> None:
+        """Open the exact selected or exported SDB with Step 1's normal safeguards."""
         self.notebook.select(self.step1)
-        self.step1.open_converted_sdb(path)
+        self.step1.open_sdb_from_pre_analysis(path, show_saved=path != self.pre_analysis.output)
 
     def _set_interface(self, mode_name: str) -> str:
         """Switch presentation shells immediately around retained workflows."""

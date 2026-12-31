@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import tkinter as tk
 import sys
+import tkinter as tk
 
 import customtkinter as ctk
+
+from aidas.ui.bindings import unbind_callback
 
 
 class DeferredScrollbar(ctk.CTkScrollbar):
@@ -47,40 +49,49 @@ class DeferredScrollbar(ctk.CTkScrollbar):
         super().destroy()
 
 
-class SettingsScrollableFrame(ctk.CTkScrollableFrame):
-    """A CTk settings panel with scoped input and dimension-aware layout."""
+class DeferredScrollableFrame(ctk.CTkScrollableFrame):
+    """Keep native scrolling, defer thumb redraws and own the window's handlers.
 
-    def __init__(self, master, **kwargs):
-        self._scoped_bindings = []
-        self._content_dimensions = None
-        self._viewport_dimension = None
-        self._wheel_after_id = None
-        self._wheel_targets = {}
+    CustomTkinter creates its own canvas and scrollbar. Keep the private
+    replacement and grid details here so dialogs can use the same adapter.
+    """
+
+    def __init__(self, master: tk.Misc, **kwargs) -> None:
+        self._scoped_bindings: list[tuple[tk.Misc, str, str]] = []
         super().__init__(master, **kwargs)
 
         original = self._scrollbar
+        values = original.get()
+        options = (
+            "width", "height", "corner_radius", "border_spacing", "minimum_pixel_length",
+            "bg_color", "fg_color", "button_color", "button_hover_color", "hover",
+            "command", "orientation",
+        )
         self._scrollbar = DeferredScrollbar(
-            self._parent_frame,
-            orientation=self._orientation,
-            command=(
-                self._parent_canvas.xview
-                if self._orientation == "horizontal"
-                else self._parent_canvas.yview
-            ),
-            width=original.cget("width"),
-            height=original.cget("height"),
-            corner_radius=original.cget("corner_radius"),
-            border_spacing=original.cget("border_spacing"),
-            minimum_pixel_length=original.cget("minimum_pixel_length"),
-            fg_color=original.cget("fg_color"),
-            button_color=original.cget("button_color"),
-            button_hover_color=original.cget("button_hover_color"),
+            self._parent_frame, **{name: original.cget(name) for name in options}
         )
         original.destroy()
-        axis = "xscrollcommand" if self._orientation == "horizontal" else "yscrollcommand"
-        self._parent_canvas.configure(**{axis: self._scrollbar.set})
         self._create_grid()
-        self.bind("<Configure>", self._on_content_configure)
+        axis = "xscrollcommand" if self._orientation == "horizontal" else "yscrollcommand"
+        self.viewport.configure(**{axis: self.scrollbar.set})
+        self.scrollbar.set(*values)
+
+    @property
+    def viewport(self) -> tk.Canvas:
+        return self._parent_canvas
+
+    @property
+    def scrollbar(self) -> DeferredScrollbar:
+        return self._scrollbar
+
+    def reserve_vertical_scrollbar_space(self) -> None:
+        """Keep content width stable when hiding and showing a vertical bar."""
+        gutter = ctk.CTkFrame(
+            self._parent_frame, width=self.scrollbar.cget("width"), height=1,
+            fg_color="transparent", corner_radius=0,
+        )
+        gutter.grid(row=1, column=1, sticky="ns", padx=(0, self._border_width + 1))
+        gutter.lower(self.scrollbar)
 
     def bind_all(self, sequence=None, func=None, add=None):
         # CTkScrollableFrame registers wheel/Shift handlers through bind_all.
@@ -92,12 +103,33 @@ class SettingsScrollableFrame(ctk.CTkScrollableFrame):
             self._scoped_bindings.append((window, sequence, binding_id))
         return binding_id
 
+    def destroy(self) -> None:
+        for window, sequence, binding_id in self._scoped_bindings:
+            try:
+                unbind_callback(window, sequence, binding_id)
+            except tk.TclError:
+                pass
+        self._scoped_bindings.clear()
+        super().destroy()
+
+
+class SettingsScrollableFrame(DeferredScrollableFrame):
+    """Batch wheel input and avoid repeated layout for unchanged dimensions."""
+
+    def __init__(self, master: tk.Misc, **kwargs) -> None:
+        self._content_dimensions = None
+        self._viewport_dimension = None
+        self._wheel_after_id = None
+        self._wheel_targets: dict[str, float] = {}
+        super().__init__(master, **kwargs)
+        self.bind("<Configure>", self._on_content_configure)
+
     def _on_content_configure(self, event):
         dimensions = (event.width, event.height)
         if dimensions == self._content_dimensions:
             return
         self._content_dimensions = dimensions
-        self._parent_canvas.configure(scrollregion=self._parent_canvas.bbox("all"))
+        self.viewport.configure(scrollregion=self.viewport.bbox("all"))
 
     def _fit_frame_dimensions_to_canvas(self, event):
         dimension = event.height if self._orientation == "horizontal" else event.width
@@ -111,7 +143,7 @@ class SettingsScrollableFrame(ctk.CTkScrollableFrame):
         if not self._check_if_valid_scroll(event.widget):
             return
         axis = "x" if self._shift_pressed else "y"
-        canvas = self._parent_canvas
+        canvas = self.viewport
         view = canvas.xview() if axis == "x" else canvas.yview()
         if view == (0.0, 1.0):
             return
@@ -138,19 +170,13 @@ class SettingsScrollableFrame(ctk.CTkScrollableFrame):
         targets, self._wheel_targets = self._wheel_targets, {}
         for axis, target in targets.items():
             if axis == "x":
-                self._parent_canvas.xview_moveto(target)
+                self.viewport.xview_moveto(target)
             else:
-                self._parent_canvas.yview_moveto(target)
+                self.viewport.yview_moveto(target)
 
     def destroy(self):
         if self._wheel_after_id is not None:
             self.after_cancel(self._wheel_after_id)
             self._wheel_after_id = None
         self._wheel_targets.clear()
-        for window, sequence, binding_id in self._scoped_bindings:
-            try:
-                tk.Misc.unbind(window, sequence, binding_id)
-            except tk.TclError:
-                pass
-        self._scoped_bindings.clear()
         super().destroy()

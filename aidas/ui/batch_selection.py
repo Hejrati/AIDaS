@@ -146,11 +146,21 @@ class BatchSelectionMixin:
         except tk.TclError:
             pass
 
-    def _refresh_header_checkbox(self):
-        ready_rows = [row for row in self.rows if not row.get("locked")]
-        image = self._checkbox_images["unchecked"]
-        if ready_rows and all(bool(row.get("include")) for row in ready_rows):
-            image = self._checkbox_images["checked"]
+    def _all_ready_selected(self) -> bool | None:
+        """Return None when there are no selectable rows."""
+        selected = None
+        for row in self.rows:
+            if row.get("locked"):
+                continue
+            if not row.get("include"):
+                return False
+            selected = True
+        return selected
+
+    def _refresh_header_checkbox(self, *, checked=None):
+        if checked is None:
+            checked = self._all_ready_selected()
+        image = self._checkbox_images["checked" if checked else "unchecked"]
         try:
             self.tree.heading("#0", image=image)
         except tk.TclError:
@@ -172,10 +182,10 @@ class BatchSelectionMixin:
         return "break"
 
     def _toggle_all_ready(self):
-        ready_rows = [row for row in self.rows if not row.get("locked")]
-        if not ready_rows:
+        selected = self._all_ready_selected()
+        if selected is None:
             return
-        include = not all(bool(row.get("include")) for row in ready_rows)
+        include = not selected
         for iid, row in self._row_by_iid.items():
             if row.get("locked"):
                 continue
@@ -183,7 +193,7 @@ class BatchSelectionMixin:
             row["include"] = include
             if changed:
                 self._refresh_row(iid, row)
-        self._refresh_header_checkbox()
+        self._refresh_header_checkbox(checked=include)
         self._notify_selection_changed()
 
     def selected_rows(self):

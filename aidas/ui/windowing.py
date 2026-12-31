@@ -10,7 +10,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import tkinter as tk
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from aidas.core.display import centered_position, work_area_bounds
 
@@ -20,20 +20,39 @@ _GA_ROOT = 2
 _DWMWA_COLOR_NONE = 0xFFFFFFFE
 
 
+def pending_tk_callbacks(window: tk.Misc) -> Iterator[tuple[str, str]]:
+    """Yield timers whose scripts can match a registered Tkinter command name."""
+    tkapp = window.tk
+    for timer in tkapp.splitlist(tkapp.call("after", "info")):
+        try:
+            script, _kind = tkapp.splitlist(tkapp.call("after", "info", timer))
+        except tk.TclError:
+            # Another callback may already have removed this timer.
+            continue
+        # Tkinter schedules a single string name for after() and after_idle().
+        # Native Tcl lists can contain unhashable Tcl_Obj values. Leave those
+        # scripts intact and compare the entire name for Python callbacks.
+        if isinstance(script, str) and script:
+            yield timer, script
+
+
 def install_window_callback_cleanup():
     """Cancel CTk window timers before Tk deletes their Tcl commands."""
     import customtkinter as ctk
     from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
     from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import AppearanceModeTracker
 
-    def wrap_destroy(original):
+    def wrap_destroy(original, *, native):
         def destroy(window):
+            # A native dialog with CTk children can own the shared DPI timer.
+            # CTkToplevel already runs cleanup before calling its Tk base class.
+            if native and (isinstance(window, ctk.CTkToplevel)
+                           or window not in ScalingTracker.window_widgets_dict):
+                return original(window)
             window._aidas_destroying = True
             owned = set(window._tclCommands or ())
             restart_scaling = restart_appearance = False
-            for timer in window.tk.call("after", "info"):
-                script = window.tk.call("after", "info", timer)[0]
-                command = window.tk.splitlist(script)[0]
+            for timer, command in pending_tk_callbacks(window):
                 if command in owned:
                     restart_scaling |= command.endswith("check_dpi_scaling")
                     restart_appearance |= command.endswith("update")
@@ -65,9 +84,9 @@ def install_window_callback_cleanup():
 
         return destroy
 
-    for window_class in (ctk.CTk, ctk.CTkToplevel):
+    for window_class in (ctk.CTk, ctk.CTkToplevel, tk.Toplevel):
         if not window_class.__dict__.get("_aidas_callback_cleanup", False):
-            window_class.destroy = wrap_destroy(window_class.destroy)
+            window_class.destroy = wrap_destroy(window_class.destroy, native=window_class is tk.Toplevel)
             window_class._aidas_callback_cleanup = True
 
 
@@ -184,14 +203,10 @@ def apply_windows_titlebar_colors(
             (35, background_hex),  # DWMWA_CAPTION_COLOR
             (36, foreground_hex),  # DWMWA_TEXT_COLOR
         ):
-            if attribute == 34 and getattr(
-                window, "_aidas_suppress_native_border", False
-            ):
+            if attribute == 34:
                 # Windows 11 build 22000+ supports COLOR_NONE. Windows 10
                 # rejects it harmlessly and uses the custom client frame.
-                colorref = ctypes.c_uint(
-                    _native_border_colorref(window, border_hex)
-                )
+                colorref = ctypes.c_uint(_native_border_colorref(window, color))
             else:
                 colorref = ctypes.c_uint(_hex_to_colorref(color))
             results.append(
@@ -217,6 +232,7 @@ def synchronize_window_chrome(
 ) -> None:
     """Apply caption colors now and once more after CTk's own redraw."""
 
+    import customtkinter as ctk
     from aidas.ui.title_bar import install_dialog_title_bar
 
     install_dialog_title_bar(window)
@@ -230,6 +246,8 @@ def synchronize_window_chrome(
         )
 
     apply()
+    if not isinstance(window, (ctk.CTk, ctk.CTkToplevel)):
+        return
     try:
         window.after(100, apply)
     except tk.TclError:

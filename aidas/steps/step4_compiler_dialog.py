@@ -22,7 +22,7 @@ from aidas.ui.components import AppButton, AppRunButton
 from aidas.ui.path_entry import bind_path_entry
 from aidas.ui.theme import COLOR_PAIRS, COLORS
 from aidas.ui.windowing import centered_logical_geometry, synchronize_window_chrome
-from aidas.utils.filesystem import DirectoryScanLimitExceeded, existing_directory, normalize_path_input
+from aidas.utils.filesystem import DirectoryScanLimitExceeded
 from aidas.utils.worker_polling import WorkerCompletionGuard
 from aidas.utils.ui_utils import (
     action_button,
@@ -96,15 +96,6 @@ class Step4CompilerDialog(CompilerPresentationMixin, ctk.CTkToplevel):
         )
         self.grab_set()
         self.input_entry.focus_set()
-
-    @staticmethod
-    def _expanded_path(value: str | os.PathLike) -> Path:
-        """Use one canonical spelling for inputs, defaults, and workbook paths."""
-        return Path(normalize_path_input(value)).resolve()
-
-    @classmethod
-    def _existing_directory(cls, value: str | os.PathLike | None) -> Path | None:
-        return existing_directory(value)
 
     def _build_ui(self) -> None:
         panel = ttk.Frame(self, padding=(16, 14, 16, 14))
@@ -237,52 +228,16 @@ class Step4CompilerDialog(CompilerPresentationMixin, ctk.CTkToplevel):
         path = self._existing_directory(folder)
         if path is None:
             return False
-        self._accepted_input_folder = str(path)
-        self.input_var.set(str(path))
-        current_output = self.output_var.get().strip()
-        previous_default = getattr(self, "_default_output_path", None)
-        custom_output = bool(
-            current_output and previous_default is not None
-            and self._expanded_path(current_output) != self._expanded_path(previous_default)
-        )
-        if not self._output_user_selected and not custom_output:
-            self._default_output_path = str(path / DEFAULT_OUTPUT_FILENAME)
-            self.output_var.set(self._default_output_path)
+        self._accept_compiler_folder(path, DEFAULT_OUTPUT_FILENAME)
         self.status_var.set(f"Ready to compile measurements in {path}.")
         return True
 
-    def _browse_input(self) -> None:
-        initial_dir = (
-            self._existing_directory(self.input_var.get())
-            or self._existing_directory(self._accepted_input_folder)
-            or Path.home()
-        )
-        selected = filedialog.askdirectory(
-            title="Select a folder containing group and subject results",
-            initialdir=str(initial_dir),
-            parent=self,
-        )
-        if not selected:
-            return
-        self.set_input_folder(selected)
-
     def _browse_output(self) -> None:
-        current_text = normalize_path_input(self.output_var.get())
-        current_path = self._expanded_path(current_text) if current_text else None
-        initial_dir = None
-        if current_path is not None:
-            initial_dir = self._existing_directory(current_path.parent)
-        if initial_dir is None:
-            initial_dir = self._existing_directory(self.input_var.get()) or Path.home()
-        initial_file = (
-            current_path.name
-            if current_path is not None and current_path.name
-            else DEFAULT_OUTPUT_FILENAME
-        )
+        initial_dir, initial_file = self._output_dialog_defaults(DEFAULT_OUTPUT_FILENAME)
         selected = filedialog.asksaveasfilename(
             title="Save compiled workbook as",
             defaultextension=".xlsx",
-            initialdir=str(initial_dir),
+            initialdir=initial_dir,
             initialfile=initial_file,
             filetypes=[("Excel workbook", "*.xlsx")],
             parent=self,
@@ -293,45 +248,9 @@ class Step4CompilerDialog(CompilerPresentationMixin, ctk.CTkToplevel):
         self.output_var.set(selected)
 
     def _validated_paths(self) -> tuple[Path, Path] | None:
-        output_text = normalize_path_input(self.output_var.get())
-        root_folder = self._existing_directory(self.input_var.get())
-        if root_folder is None:
-            messagebox.showerror(
-                "Missing folder",
-                "Choose an existing folder containing group and subject results.",
-                parent=self,
-            )
-            return None
-        if not output_text:
-            messagebox.showerror(
-                "Missing output",
-                "Choose where to save the compiled Excel workbook.",
-                parent=self,
-            )
-            return None
-
-        output_path = self._expanded_path(output_text)
-        if not output_path.suffix:
-            output_path = output_path.with_suffix(".xlsx")
-        elif output_path.suffix.lower() != ".xlsx":
-            messagebox.showerror(
-                "Invalid output",
-                "The compiled workbook must use the .xlsx file extension.",
-                parent=self,
-            )
-            return None
-        if not output_path.parent.is_dir():
-            messagebox.showerror(
-                "Invalid output folder",
-                "Choose an existing folder for the compiled workbook.",
-                parent=self,
-            )
-            return None
-
-        self._accepted_input_folder = str(root_folder)
-        self.input_var.set(str(root_folder))
-        self.output_var.set(str(output_path))
-        return root_folder, output_path
+        return self._validate_compiler_paths(
+            output_name="compiled Excel workbook", short_name="compiled workbook",
+        )
 
     def _run_clicked(self) -> None:
         if self._running:
@@ -371,19 +290,8 @@ class Step4CompilerDialog(CompilerPresentationMixin, ctk.CTkToplevel):
             self._poll_after_id = self.after(self.EVENT_POLL_MS, self._poll_events)
 
     def _set_running(self, running: bool) -> None:
-        self._running = bool(running)
-        state = "disabled" if running else "normal"
-        for control in (
-            self.input_entry,
-            self.input_browse_button,
-            self.include_fovea_checkbox,
-            self.output_entry,
-            self.output_browse_button,
-        ):
-            control.configure(state=state)
-        self.run_button.configure(
-            state=state,
-        )
+        super()._set_running(running)
+        self.run_button.configure(state="disabled" if running else "normal")
         if running:
             self.status_var.set("Compiling measurements…")
             self.progress.configure(maximum=1, value=0)

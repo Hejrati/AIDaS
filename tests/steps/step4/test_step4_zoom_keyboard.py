@@ -141,14 +141,20 @@ class Step4ZoomKeyboardTests(unittest.TestCase):
         outside.pack()
         dialog = self._open_dialog()
         tag = dialog._profile_navigation_key_tag
+        commands = tuple(dialog._profile_navigation_bindings.values())
+        self.assertEqual(len(commands), 4)
+        other = self.root.bind_class(tag, "<space>", lambda _event: None, add="+")
         self.assertNotIn(tag, outside.bindtags())
         self._press(outside, "Right")
         self.navigate.assert_not_called()
         dialog.close()
         self.root.update()
 
-        for sequence in ("<Left>", "<Right>"):
+        for sequence in ("<Left>", "<Right>", "<Return>"):
             self.assertEqual(self.root.bind_class(tag, sequence), "")
+        self.assertIn(other, self.root.bind_class(tag, "<space>"))
+        for command in commands:
+            self.assertFalse(self.root.tk.call("info", "commands", command))
         self._press(outside, "Right")
         # An already-dispatched key callback also becomes harmless after close.
         dialog._on_profile_navigation_key(SimpleNamespace(keysym="Right"))

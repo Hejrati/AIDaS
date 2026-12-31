@@ -15,11 +15,15 @@ from aidas.services.feedback import (
     FEEDBACK_EMAIL, collect_diagnostics, feedback_mailto, report_preview,
     save_report, validate_attachments, validate_sharing_link,
 )
+from aidas.ui.bindings import unbind_callback
 from aidas.ui.components import AppButton
 from aidas.ui.scrolling import SettingsScrollableFrame
 from aidas.core.display import work_area_bounds
 from aidas.ui.theme import COLOR_PAIRS
-from aidas.ui.windowing import centered_logical_geometry, logical_window_size, physical_window_size, synchronize_window_chrome
+from aidas.ui.windowing import (
+    centered_logical_geometry, logical_window_size, pending_tk_callbacks,
+    physical_window_size, synchronize_window_chrome,
+)
 from aidas.utils.ui_utils import apply_app_icon_to
 
 
@@ -44,9 +48,8 @@ class _FeedbackWindow(ctk.CTkToplevel):
                 visit(child)
         try:
             visit(self)
-            for timer in self.tk.call("after", "info"):
-                script = self.tk.call("after", "info", timer)[0]
-                owner = owners.get(self.tk.splitlist(script)[0])
+            for timer, command in pending_tk_callbacks(self):
+                owner = owners.get(command)
                 if owner is not None:
                     owner.after_cancel(timer)
         except tk.TclError:
@@ -59,9 +62,13 @@ class _FeedbackScrollableFrame(SettingsScrollableFrame):
 
     def install_window_scrolling(self, window):
         self._wheel_tag = f"AIDaSFeedbackWheel{self._w}"
-        self._wheel_window = window
+        # Tk registers class callbacks on the root. Keep their IDs so closing
+        # this dialog also releases the Python commands held by the root.
+        root = window._root()
+        self._wheel_bindings = []
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            window.bind_class(self._wheel_tag, sequence, self._route_wheel)
+            binding_id = root.bind_class(self._wheel_tag, sequence, self._route_wheel)
+            self._wheel_bindings.append((root, sequence, binding_id))
 
         def visit(widget):
             if widget is not window and isinstance(widget, tk.Toplevel):
@@ -76,19 +83,17 @@ class _FeedbackScrollableFrame(SettingsScrollableFrame):
         # Text's native class handler runs before toplevel/global bindings.
         # This capture tag routes exactly once and leaves other windows alone.
         self._mouse_wheel_all(SimpleNamespace(
-            widget=self._parent_canvas, delta=event.delta, num=event.num,
+            widget=self.viewport, delta=event.delta, num=event.num,
         ))
         return "break"
 
     def destroy(self):
-        window = getattr(self, "_wheel_window", None)
-        if window is not None:
-            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                try:
-                    window.unbind_class(self._wheel_tag, sequence)
-                except tk.TclError:
-                    pass
-            self._wheel_window = None
+        for root, sequence, binding_id in getattr(self, "_wheel_bindings", ()):
+            try:
+                unbind_callback(root, sequence, binding_id, bindtag=self._wheel_tag)
+            except tk.TclError:
+                pass
+        self._wheel_bindings = []
         super().destroy()
 
 
@@ -199,13 +204,16 @@ class FeedbackDialog(_FeedbackWindow):
         label(f"To: {FEEDBACK_EMAIL}\nSave a text report for email, then open your email app to attach it and send it.")
         label("Problem summary", required=True)
         self.summary = ctk.CTkEntry(body, placeholder_text="For example: Step 3 fails while flattening an image")
-        self.summary.grid(row=row, column=0, sticky="ew", padx=8); row += 1
+        self.summary.grid(row=row, column=0, sticky="ew", padx=8)
+        row += 1
         label("What happened? Include steps to reproduce, expected results, and actual results.", required=True)
         self.description = ctk.CTkTextbox(body, height=110)
-        self.description.grid(row=row, column=0, sticky="ew", padx=8); row += 1
+        self.description.grid(row=row, column=0, sticky="ew", padx=8)
+        row += 1
         self.include_logs = tk.BooleanVar(self, value=True)
         logs_row = ctk.CTkFrame(body, fg_color="transparent")
-        logs_row.grid(row=row, column=0, sticky="ew", padx=8, pady=(12, 6)); row += 1
+        logs_row.grid(row=row, column=0, sticky="ew", padx=8, pady=(12, 6))
+        row += 1
         self.logs_check = ctk.CTkCheckBox(logs_row, text="Include relevant recent logs", variable=self.include_logs,
                                          command=self._invalidate_report)
         self.logs_check.pack(side="left")
@@ -224,7 +232,8 @@ class FeedbackDialog(_FeedbackWindow):
               "Text reports include anonymous file details and checksums; they do not embed sample contents. "
               "Full data ZIPs include the selected files unchanged. Remove patient details and other private information first.")
         actions = ctk.CTkFrame(body, fg_color="transparent")
-        actions.grid(row=row, column=0, sticky="ew", padx=8); row += 1
+        actions.grid(row=row, column=0, sticky="ew", padx=8)
+        row += 1
         self.add_button = AppButton(actions, text="Add files...", command=self._add_files)
         self.add_button.pack(side="left", padx=(0, 6))
         self.clear_button = AppButton(actions, text="Clear files", command=self._clear_files)
@@ -233,7 +242,8 @@ class FeedbackDialog(_FeedbackWindow):
         label("Secure sample-data link (optional)")
         self._sharing_link_placeholder = "https://... (your approved sharing service)"
         self.sharing_link = ctk.CTkEntry(body, placeholder_text=self._sharing_link_placeholder)
-        self.sharing_link.grid(row=row, column=0, sticky="ew", padx=8); row += 1
+        self.sharing_link.grid(row=row, column=0, sticky="ew", padx=8)
+        row += 1
         label("To share sample data, upload the ZIP yourself to a service approved by your organization "
               "and paste its HTTPS sharing link. The app does not upload files.")
         self.approved = tk.BooleanVar(self, value=False)

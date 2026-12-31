@@ -17,6 +17,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageTk
 from customtkinter.windows.widgets.core_rendering import CTkCanvas, DrawEngine
 from customtkinter.windows.widgets.core_widget_classes import CTkBaseClass
 
+from aidas.ui.bindings import unbind_callback
+
 
 _SCALE = 4
 _CORNER_SCALE = 16
@@ -64,6 +66,10 @@ def _rectangle_mask(size: tuple[int, int], bounds: tuple[float, ...]) -> Image.I
         return mask
     x0, y0 = math.floor(left), math.floor(top)
     x1, y1 = math.ceil(right), math.ceil(bottom)
+    # Integral edges need no coverage calculation or temporary image.
+    if (left, top, right, bottom) == (x0, y0, x1, y1):
+        mask.paste(255, (x0, y0, x1, y1))
+        return mask
     width, height = x1 - x0, y1 - y0
     block = Image.new("L", (width, height), 255)
     draw = ImageDraw.Draw(block)
@@ -204,7 +210,7 @@ def _canvas_configured(canvas: CTkCanvas, event) -> None:
 def _canvas_mapped(canvas: CTkCanvas) -> None:
     binding = canvas._aidas_paint_on_map
     canvas._aidas_paint_on_map = None
-    canvas.unbind("<Map>", binding)
+    unbind_callback(canvas, "<Map>", binding)
     _schedule(canvas)
 
 

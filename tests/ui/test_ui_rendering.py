@@ -102,6 +102,18 @@ class _CanvasStub:
 
 
 class RoundedBorderMaskTests(unittest.TestCase):
+    def test_integral_masks_fill_only_the_clipped_rectangle_without_a_second_bitmap(self):
+        for bounds in ((0, 0, 8, 6), (1.0, 1.0, 7.0, 5.0), (-2, 1, 4, 9), (2, 2, 2, 3), (10, 2, 14, 7)):
+            with self.subTest(bounds=bounds), patch.object(Image, "new", wraps=Image.new) as allocate:
+                mask = rendering._rectangle_mask((8, 6), bounds)
+                allocate.assert_called_once()
+                left, top, right, bottom = bounds
+                expected = bytes(
+                    255 if left <= x < right and top <= y < bottom else 0
+                    for y in range(6) for x in range(8)
+                )
+                self.assertEqual(mask.tobytes(), expected)
+
     def test_thin_borders_form_a_closed_connected_perimeter_at_corner_joins(self):
         # Sidebar cards, small icon buttons, and workflow navigation all use
         # thin strokes; a disconnected corner or a missing join must fail.

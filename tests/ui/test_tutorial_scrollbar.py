@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 import tkinter as tk
 import unittest
-from unittest import mock
 
 import customtkinter as ctk
 
@@ -20,6 +19,27 @@ class TutorialScrollbarTests(unittest.TestCase):
         self.root.attributes("-alpha", 0)
         self.root.geometry("600x400+0+0")
         self.addCleanup(self.root.destroy)
+
+    def test_repeated_close_removes_only_the_panels_input_handlers(self):
+        sequences = (
+            "<MouseWheel>", "<Button-4>", "<Button-5>",
+            "<KeyPress-Shift_L>", "<KeyRelease-Shift_L>",
+            "<KeyPress-Shift_R>", "<KeyRelease-Shift_R>",
+        )
+        self.root.bind("<MouseWheel>", lambda event: None, add="+")
+
+        def bindings():
+            return {
+                sequence: (self.root.bind(sequence).strip(), self.root.bind_all(sequence).strip())
+                for sequence in sequences
+            }
+
+        before = bindings()
+        for _ in range(2):
+            panel = _TutorialScrollableFrame(self.root)
+            self.assertNotEqual(bindings(), before)
+            panel.destroy()
+            self.assertEqual(bindings(), before)
 
     def test_native_grid_and_scrollbar_bounds_match_at_fractional_scales_and_after_transition(self):
         previous_scaling = ctk.ScalingTracker.widget_scaling

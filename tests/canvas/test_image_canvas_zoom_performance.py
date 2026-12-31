@@ -92,6 +92,27 @@ class ImageCanvasZoomPerformanceTests(unittest.TestCase):
         self.assertIsNone(widget._pending_zoom_focus)
         self.assertIsNone(widget._zoom_redraw_after_id)
 
+    def test_preview_frame_replaces_visible_pixels_without_moving_the_view(self):
+        widget = self.widget
+        widget.set_zoom(2)
+        widget._scroll_x("moveto", 0.25)
+        widget._scroll_y("moveto", 0.05)
+        focus = self._center_image_point()
+        photo = widget._photo
+        item = widget._img_id
+        replacement = np.full(self.image.shape, 87, dtype=np.uint8)
+        widget.set_image(replacement, preserve_view=True)
+        self.assertIs(widget._photo, photo)
+        self.assertEqual(widget._img_id, item)
+        self.assertEqual(widget.get_zoom(), 2)
+        self.assertEqual(self._center_image_point(), focus)
+        self.assertEqual(ImageTk.getimage(photo).getchannel("R").getextrema(), (87, 87))
+        self.assertIs(widget.get_image(), replacement)
+
+        widget.set_image(replacement[:, :40], preserve_view=True)
+        self.assertIsNot(widget._photo, photo)
+        self.assertAlmostEqual(widget.get_zoom(), widget.canvas.winfo_height() / 240 * 0.95)
+
     def test_public_set_zoom_remains_synchronous_and_paints_one_tile(self):
         with mock.patch(
             "aidas.canvas.image_canvas.ImageTk.PhotoImage", wraps=ImageTk.PhotoImage,

@@ -48,13 +48,13 @@ def _write_flat_light_pair(folder: Path) -> Path:
 class Step3Step4HandoffTests(unittest.TestCase):
     def test_step3_handoff_stays_in_a_fixed_sidebar_footer(self):
         source = inspect.getsource(Step3Frame._build_ui)
-        footer_start = source.index("self.step_actions_footer = ttk.Frame(")
-        button_start = source.index("self.continue_to_step4_button = AppButton(")
-        footer_source = source[footer_start:button_start]
+        footer_source = inspect.getsource(Step3Frame.add_sidebar_footer)
 
         self.assertIn("self.sidebar_shell,", footer_source)
         self.assertIn('side="bottom"', footer_source)
         self.assertIn("before=self.sidebar", footer_source)
+        self.assertIn("self.step_actions_footer = self.add_sidebar_footer()", source)
+        self.assertIn("self.pack_footer_action(self.continue_to_step4_button)", source)
 
     def test_step3_normalizes_complete_result_pairs_in_stable_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:

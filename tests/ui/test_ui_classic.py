@@ -95,7 +95,9 @@ class ClassicApplicationMenuTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def _build(self, feedback_command=None):
-        callback = lambda name: lambda *args: self.calls.append((name, *args))
+        def callback(name):
+            return lambda *args: self.calls.append((name, *args))
+
         return classic.build_classic_application_menu(
             self.root,
             interface_modes=("Modern", "Classic"),
@@ -131,7 +133,7 @@ class ClassicApplicationMenuTests(unittest.TestCase):
         )
         self.assertEqual(
             [item[1].get("label") for item in menu.file_menu.items],
-            ["Open E2E...", "Browse SDB Parent Directory", "Settings...", None, "Exit"],
+            ["Open E2E or SDB...", "Browse SDB Parent Directory", "Settings...", None, "Exit"],
         )
         self.assertEqual(
             [item[1]["label"] for item in menu.view_menu.items],

@@ -185,10 +185,15 @@ class ImageCanvas(ttk.Frame):
         super().destroy()
 
     # ---------------------------------------------------------- public API
-    def set_image(self, data: np.ndarray | None, *, defer_render=False):
-        """Set a 2-D image, optionally deferring paint to an upcoming fit."""
+    def set_image(self, data: np.ndarray | None, *, defer_render=False, preserve_view=False):
+        """Set a 2-D image. Same-sized preview frames can retain zoom and pan."""
         self._cancel_pending_zoom()
         self._last_mouse_sample = None
+        reuse_view = (
+            preserve_view and data is not None and self._display_pil is not None
+            and self._img_id is not None and self._data.shape == np.shape(data)
+            and not self._canvas_size_changed()
+        )
         if data is None:
             self._data = None
             self._display_data = None
@@ -218,9 +223,15 @@ class ImageCanvas(ttk.Frame):
         self._drag_vertical_line = False
         if defer_render:
             return
-        if data is not None:
-            self._auto_zoom()
-        self._redraw()
+        if reuse_view:
+            # Keep the canvas item in place when only the scan pixels changed.
+            self._base_size = (id(self._data), *self._base_size[1:])
+            self._render_visible_image(update_annotations=False, reuse_photo=True)
+            self._redraw_overlays()
+        else:
+            if data is not None:
+                self._auto_zoom()
+            self._redraw()
         self._refresh_cursor_for_mode()
         if data is not None:
             self._emit_zoom_change()
@@ -774,7 +785,7 @@ class ImageCanvas(ttk.Frame):
         self._render_visible_image(update_annotations=False)
         self._redraw_overlays()
 
-    def _render_visible_image(self, *, update_annotations=True):
+    def _render_visible_image(self, *, update_annotations=True, reuse_photo=False):
         """Render only source pixels intersecting the current canvas viewport."""
         if self._data is None or self._display_pil is None:
             return
@@ -833,19 +844,18 @@ class ImageCanvas(ttk.Frame):
         tile = self._display_pil.crop(
             (source_x0, source_y0, source_x1, source_y1)
         ).resize((tile_width, tile_height), RESAMPLE_NEAREST)
-        self._photo = ImageTk.PhotoImage(tile)
         tile_x = image_left + source_x0 * self._zoom
         tile_y = image_top + source_y0 * self._zoom
-        if self._img_id is None:
-            self._img_id = self.canvas.create_image(
-                tile_x,
-                tile_y,
-                anchor="nw",
-                image=self._photo,
-            )
-        else:
+        if reuse_photo and self._photo is not None and tile.size == (self._photo.width(), self._photo.height()):
+            self._photo.paste(tile)
             self.canvas.coords(self._img_id, tile_x, tile_y)
-            self.canvas.itemconfigure(self._img_id, image=self._photo)
+        else:
+            self._photo = ImageTk.PhotoImage(tile)
+            if self._img_id is None:
+                self._img_id = self.canvas.create_image(tile_x, tile_y, anchor="nw", image=self._photo)
+            else:
+                self.canvas.coords(self._img_id, tile_x, tile_y)
+                self.canvas.itemconfigure(self._img_id, image=self._photo)
         self.canvas.tag_lower(self._img_id)
         if update_annotations:
             if self.__dict__.get("_overlays_need_redraw", False):

@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable
 
+from aidas.utils.cloud_storage import is_cloud_path
+
 
 DirectoryScanError = tuple[Path, str]
 MAX_SCAN_SUBFOLDERS = 500
@@ -183,12 +185,14 @@ def find_sdb_directories(
     root: str | os.PathLike,
     *,
     cancel_event=None,
+    on_match: Callable[[Path, list[str]], None] | None = None,
 ) -> tuple[dict[Path, list[Path]], list[DirectoryScanError]]:
     """Return folders below *root* that directly contain ``.sdb`` files.
 
     The selected root is included when it contains SDB files itself. File and
     directory ordering is deterministic and case-insensitive so the result can
-    be used directly by the Step 1 work-queue browser.
+    be used directly by the Step 1 work-queue browser. If supplied, on_match
+    receives the folder and all filenames from the same walk for prefiltering.
     """
 
     root = Path(root)
@@ -199,10 +203,27 @@ def find_sdb_directories(
         path = Path(exc.filename) if exc.filename else root
         errors.append((path, str(exc)))
 
+    def local_folder(path: Path) -> bool:
+        if is_cloud_path(path):
+            errors.append((path, "Cloud storage. Copy this folder to a local disk outside synced folders."))
+            return False
+        return True
+
+    if cancel_event is not None and cancel_event.is_set():
+        return {}, []
+    if not local_folder(root):
+        return {}, errors
     for folder, dirnames, filenames in walk_bounded_directories(
         root, onerror=record_error, cancel_event=cancel_event,
     ):
-        dirnames.sort(key=str.lower)
+        # Prune nested sync roots before os.walk lists their contents.
+        local = []
+        for name in dirnames:
+            if cancel_event is not None and cancel_event.is_set():
+                return {}, []
+            if local_folder(Path(folder) / name):
+                local.append(name)
+        dirnames[:] = sorted(local, key=str.lower)
         sdb_names = sorted(
             (name for name in filenames if name.lower().endswith(".sdb")),
             key=str.lower,
@@ -210,6 +231,8 @@ def find_sdb_directories(
         if sdb_names:
             directory = Path(folder)
             matches[directory] = [directory / name for name in sdb_names]
+            if on_match is not None:
+                on_match(directory, filenames)
 
     return ({} if cancel_event is not None and cancel_event.is_set() else matches), errors
 

@@ -34,8 +34,8 @@ def show_result_preview(
         size = current_size()
         if pending is None and min(size) > 1 and size != label.preview_size:
             pending = size, executor.submit(
-                _prepare_preview_image, image, size, background, align_top,
-                plot_bounds, plot_margins, plot_box_aspect, layout,
+                prepare_preview_image, image, size, background, layout=layout, align_top=align_top,
+                bounds=plot_bounds, margins=plot_margins, aspect=plot_box_aspect,
             )
         queue_poll()
 
@@ -93,15 +93,19 @@ def show_result_preview(
     label.bind("<Map>", queue_redraw, add="+")
     label.bind("<Destroy>", cleanup, add="+")
     if on_click is not None:
+        def activate(_event):
+            return on_click()
+
         label.configure(cursor="hand2", takefocus=True)
-        label.bind("<Button-1>", lambda _event: on_click(), add="+")
-        label.bind("<Return>", lambda _event: on_click(), add="+")
-        label.bind("<space>", lambda _event: on_click(), add="+")
+        label.bind("<Button-1>", activate, add="+")
+        label.bind("<Return>", activate, add="+")
+        label.bind("<space>", activate, add="+")
     queue_redraw()
     return label
 
 
-def _prepare_preview_image(image, size, background, align_top, bounds, margins, aspect, layout):
+def prepare_preview_image(image, size, background, *, layout, bounds, margins, aspect, align_top=False):
+    """Return the same bitmap and placement for standalone and grid previews without touching Tk."""
     width, height = size
     source = image if image.mode == "RGB" else image.convert("RGB")
     if bounds is not None and margins is not None:

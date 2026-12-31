@@ -780,7 +780,7 @@ class ApplicationMenuBar(ctk.CTkFrame):
     def _items_for(self, menu_name: str) -> tuple[_MenuItem, ...]:
         if menu_name == "File":
             return (
-                _MenuItem("command", "Open E2E...", self._browse_e2e_command),
+                _MenuItem("command", "Open E2E or SDB...", self._browse_e2e_command),
                 _MenuItem("command", "Browse SDB Parent Directory", self._browse_sdb_command),
                 _MenuItem("separator"),
                 _MenuItem("command", "Exit", self._exit_command),

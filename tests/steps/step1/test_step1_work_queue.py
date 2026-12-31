@@ -12,7 +12,6 @@ from aidas.steps.step1_resize_raw import Step1Frame, _SdbProblem
 from aidas.steps.step2_annotate import Step2Frame
 from aidas.utils.crop_metadata import CropRecord, METADATA_NAME, file_sha256
 from aidas.utils.io_utils import read_analyze, write_analyze
-from aidas.utils.ui_layout import COLORS
 from tests.support.sdb_fixture import write_tracked_crop
 
 
@@ -20,26 +19,21 @@ class _ListboxStub:
     def __init__(self):
         self.items = []
         self.selection = ()
-        self.configured_rows = []
+        self.statuses = []
 
-    def delete(self, _first, _last):
-        self.items.clear()
+    def replace_rows(self, rows):
+        self.items = [label for label, _ in rows]
+        self.statuses = [status for _, status in rows]
         self.selection = ()
 
-    def insert(self, _where, *values):
-        self.items.extend(values)
+    def update_statuses(self, statuses):
+        self.statuses = list(statuses)
 
-    def itemconfigure(self, index, **_options):
-        self.configured_rows.append((index, _options))
-
-    def selection_set(self, index):
+    def select_index(self, index):
         self.selection = (index,)
 
-    def selection_clear(self, _first, _last):
-        self.selection = ()
-
-    def see(self, _index):
-        pass
+    def selection_set(self, index):
+        self.select_index(index)
 
     def curselection(self):
         return self.selection
@@ -330,6 +324,7 @@ class Step1WorkQueueTests(unittest.TestCase):
         frame._populate_sdb_files("folder", select_first=True)
 
         self.assertEqual(frame.sdb_listbox.selection, (0,))
+        self.assertEqual(frame.sdb_listbox.statuses, ["uncropped", "uncropped"])
         self.assertEqual(frame._sdb_files[0], "folder/first.sdb")
 
     def test_preview_opens_the_selected_first_image(self):
@@ -408,6 +403,42 @@ class Step1WorkQueueTests(unittest.TestCase):
             ("folder-c", 0, "folder-c/fourth.sdb"),
         )
 
+    def test_queue_refresh_checks_each_file_once_even_from_a_rejected_preview(self):
+        frame = self._queue_frame()
+        frame.queue_progress_var = _StringVarStub()
+        frame.back_sdb_btn = _ButtonStub()
+        frame.next_sdb_btn = _ButtonStub()
+        frame.current_file = "folder-a/second.sdb"
+        frame._rejected_sdbs = {frame._path_key(frame.current_file): _SdbProblem.UNREADABLE}
+        frame._sdb_directories = ["folder-a"]
+        with patch.object(frame, "_sdb_is_in_batch", wraps=frame._sdb_is_in_batch) as eligible:
+            frame._update_queue_controls()
+        self.assertEqual(frame.queue_progress_var.get(), "(0/3)")
+        self.assertEqual(frame.back_sdb_btn.state, "normal")
+        self.assertEqual(frame.next_sdb_btn.state, "normal")
+        self.assertEqual(eligible.call_count, 4)
+
+        frame.current_file = "elsewhere/missing.sdb"
+        frame._update_queue_controls()
+        self.assertEqual(frame.back_sdb_btn.state, "disabled")
+        self.assertEqual(frame.next_sdb_btn.state, "disabled")
+
+    def test_saved_light_pair_matches_both_original_planes_without_copying_the_stack(self):
+        pixels = np.arange(-24, 24, dtype=np.int16).reshape(6, 8)
+        for image in (pixels, pixels[::-1, ::2], pixels.astype(np.uint16), pixels.astype(">i2")):
+            with self.subTest(dtype=image.dtype, strides=image.strides), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                frame = self._crop_frame(folder)
+                frame.processed_image = image
+                expected = write_analyze(folder / "expected", np.stack([image, image]))
+                with patch("aidas.steps.step1_resize_raw.write_analyze", wraps=write_analyze) as write:
+                    self.assertTrue(frame._save_processed_image())
+                for original in expected:
+                    self.assertEqual((folder / "light").with_suffix(Path(original).suffix).read_bytes(),
+                                     Path(original).read_bytes())
+                planes = write.call_args.args[1]
+                self.assertTrue(np.shares_memory(planes[0], planes[1]))
+
     def test_queue_controls_show_aggregate_progress_and_available_neighbors(self):
         frame = self._queue_frame()
         frame._cropped_sdb_files.add(frame._path_key("folder-a/second.sdb"))
@@ -467,11 +498,7 @@ class Step1WorkQueueTests(unittest.TestCase):
             "damaged.sdb (Unreadable SDB)", "multiple.sdb (Multiple OCT scans)", "shifted.sdb (Shifted OCT)",
             "both.sdb (Multiple OCT scans, shifted OCT)",
         ])
-        styles = dict(frame.sdb_listbox.configured_rows)
-        self.assertEqual(styles[0]["foreground"], COLORS.danger)
-        self.assertEqual(styles[1]["foreground"], COLORS.warning)
-        self.assertEqual(styles[2]["foreground"], COLORS.danger)
-        self.assertEqual(styles[3]["foreground"], COLORS.danger)
+        self.assertEqual(frame.sdb_listbox.statuses, ["danger", "warning", "danger", "danger"])
         self.assertEqual(frame._sdb_queue_progress(), (0, 0))
         self.assertFalse(frame._all_sdb_images_saved())
         self.assertEqual(frame._completed_output_folders(), [])
@@ -783,7 +810,7 @@ class Step1WorkQueueTests(unittest.TestCase):
 
         frame._refresh_sdb_progress_colors()
 
-        self.assertEqual(frame.sdb_listbox.configured_rows[0][0], 0)
+        self.assertEqual(frame.sdb_listbox.statuses, ["success"])
 
     def test_programmatic_directory_selection_does_not_open_an_image(self):
         frame = Step1Frame.__new__(Step1Frame)

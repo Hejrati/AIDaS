@@ -16,12 +16,17 @@ from aidas.ui.theme import (
 )
 
 
+class _TestRoot(ctk.CTk):
+    # Match AIDaSApp so theme changes don't refocus a just-closed dialog.
+    _deactivate_windows_window_header_manipulation = True
+
+
 class BrightPixelNoticeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = None
         try:
-            cls.root = tk.Tk()
+            cls.root = _TestRoot()
             cls.root.withdraw()
             cls.root.attributes("-alpha", 0)
             cls.root.geometry("400x320+10000+10000")
@@ -39,12 +44,16 @@ class BrightPixelNoticeTests(unittest.TestCase):
             cls.root = None
 
     def setUp(self):
+        self.callback_errors = []
+        self.root.report_callback_exception = lambda *error: self.callback_errors.append(error)
         self.parent = tk.Canvas(self.root, highlightthickness=0, borderwidth=0)
         self.parent.pack(fill="both", expand=True)
 
     def tearDown(self):
         if self.parent.winfo_exists():
             self.parent.destroy()
+        self.root.update()
+        self.assertEqual(self.callback_errors, [])
 
     def _notice(self, callback):
         notice = BrightPixelNotice(
@@ -147,17 +156,18 @@ class BrightPixelNoticeTests(unittest.TestCase):
                     self.assertEqual(
                         notice.cget("background"), resolve_color(COLOR_PAIRS["surface_elevated"])
                     )
-                    self.assertEqual(
-                        notice._body.cget("foreground"), resolve_color(COLOR_PAIRS["text"])
-                    )
+                    warning = notice._warning
+                    self.assertEqual(warning.cget("fg_color"), COLOR_PAIRS["danger_soft"])
+                    self.assertEqual(warning.message.cget("text_color"), COLOR_PAIRS["text"])
+                    self.assertIn("4 unusually bright pixels", warning.message.cget("text"))
                     self.assertEqual(
                         resolve_color(notice.fix_button.cget("fg_color")), resolve_color(COLOR_PAIRS["primary"])
                     )
                     self.assertEqual(
                         resolve_color(notice.ignore_button.cget("fg_color")), resolve_color(COLOR_PAIRS["button"])
                     )
-                    self.assertEqual(notice._icon.cget("foreground"), resolve_color(COLOR_PAIRS["danger"]))
-                    self.assertEqual(notice._title.cget("foreground"), resolve_color(COLOR_PAIRS["text"]))
+                    self.assertIsInstance(warning.icon.cget("image"), ctk.CTkImage)
+                    self.assertEqual(warning.title.cget("text_color"), COLOR_PAIRS["danger"])
                     checkbox_center = notice.auto_fix_checkbox.winfo_rooty() + notice.auto_fix_checkbox.winfo_height() / 2
                     button_center = notice.fix_button.winfo_rooty() + notice.fix_button.winfo_height() / 2
                     self.assertLessEqual(abs(checkbox_center - button_center), 1)
@@ -174,7 +184,8 @@ class BrightPixelNoticeTests(unittest.TestCase):
                         notice.ignore_button.winfo_rootx() + notice.ignore_button.winfo_width(),
                         notice.winfo_rootx() + notice.winfo_width() - 12,
                     )
-                    self.assertLessEqual(int(notice._body.cget("wraplength")), notice.winfo_width())
+                    self.assertLessEqual(warning.message.winfo_x() + warning.message.winfo_width(),
+                                         warning.winfo_width())
                     self.assertEqual(notice._actions.grid_info()["sticky"], "e")
                     self.assertLessEqual(
                         notice.ignore_button.winfo_rooty() + notice.ignore_button.winfo_height(),

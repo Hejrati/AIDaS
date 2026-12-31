@@ -1,12 +1,15 @@
 from pathlib import Path
+import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
 import customtkinter as ctk
 
-from aidas.steps.step1_resize_raw import SDB_PREF_KEY, Step1Frame
+from aidas.steps.step1_resize_raw import SDB_PREF_KEY, Step1Frame, _SdbProblem
+from aidas.ui.canvas_prompt import SourceErrorPrompt
 
 
 class _QuietRoot(ctk.CTk):
@@ -114,6 +117,66 @@ class Step1DirectoryEntryTests(unittest.TestCase):
         self.assertEqual(self.frame.sdb_dir_var.get(), str(self.target))
         self.assertEqual(self.frame.sdb_dir_edit_var.get(), str(self.target))
         scan.assert_called_once_with(preview_first=True)
+
+    def test_synced_folder_never_replaces_the_queue_and_retry_can_choose_local(self):
+        local = self.original / "Local"
+        local.mkdir()
+        self._type_address(str(self.target))
+        with (mock.patch.dict(os.environ, {"OneDrive": str(self.target)}),
+              mock.patch.object(self.frame, "refresh_sdb_list") as scan,
+              mock.patch("aidas.steps.step1_resize_raw.filedialog.askdirectory", return_value=str(local))):
+            self.assertFalse(self.frame._open_sdb_directory_from_entry())
+            self.root.update()
+            prompt = self.frame.grab_current()
+            self.assertIsInstance(prompt, SourceErrorPrompt)
+            self.assertEqual(prompt.confirm_btn.cget("text"), "Choose Local Folder")
+            self.assertEqual(self.frame.sdb_dir_var.get(), str(self.original))
+            self.preferences.set.assert_not_called()
+            scan.assert_not_called()
+            prompt.confirm_btn.invoke()
+            self.assertEqual(self.frame.sdb_dir_var.get(), str(local))
+            scan.assert_called_once_with(preview_first=True)
+            self.assertIsNone(self.root.grab_current())
+
+    def test_cloud_file_is_blocked_before_parsing_and_retry_opens_the_local_queue(self):
+        remote = self.target / "scan.sdb"
+        remote.touch()
+        local = self.original / remote.name
+        local.touch()
+        with (mock.patch.dict(os.environ, {"OneDrive": str(self.target)}),
+              mock.patch("aidas.steps.step1_resize_raw.detect_sdb_image") as detect,
+              mock.patch("aidas.steps.step1_resize_raw.filedialog.askopenfilename", return_value=str(local)),
+              mock.patch.object(self.frame, "open_sdb_from_pre_analysis") as open_local):
+            self.assertFalse(self.frame._open_raw(str(remote)))
+            self.root.update()
+            prompt = self.frame.grab_current()
+            self.assertIsInstance(prompt, SourceErrorPrompt)
+            self.assertEqual(prompt.details.cget("text"), remote.name)
+            self.assertFalse(self.frame._sdb_is_in_batch(str(remote)))
+            detect.assert_not_called()
+            prompt.confirm_btn.invoke()
+            open_local.assert_called_once_with(str(local), show_saved=True)
+
+    def test_background_scan_does_not_read_an_offline_sdb_to_verify_an_old_crop(self):
+        remote = self.target / "placeholder.sdb"
+        remote.touch()
+        local = self.target / "scan.sdb"
+        local.touch()
+        for name in ("light.hdr", "light.img"):
+            (self.target / name).touch()
+        def is_offline(path):
+            return Path(path) == remote
+
+        with (mock.patch("aidas.steps.step1_resize_raw.is_cloud_path", side_effect=is_offline),
+              mock.patch("aidas.utils.crop_metadata.is_cloud_path", side_effect=is_offline),
+              mock.patch("aidas.steps.step1_resize_raw.detect_sdb_image", return_value=None) as detect,
+              mock.patch("aidas.utils.legacy_crop.read_legacy_light") as read):
+            files, saved, errors, problems = self.frame._scan_sdb_directory(self.target, threading.Event())
+        self.assertEqual(files[str(self.target)], [str(remote), str(local)])
+        self.assertFalse(saved or errors)
+        self.assertEqual(problems, {self.frame._path_key(remote): _SdbProblem.CLOUD})
+        read.assert_not_called()
+        detect.assert_called_once_with(str(local), read_companion=False)
 
     def _open_scrolling_folder_completion(self):
         sidebar = self.frame.sidebar

@@ -5,7 +5,6 @@ from __future__ import annotations
 import queue
 import threading
 import tkinter as tk
-from types import SimpleNamespace
 
 from aidas.core.display import monitor_work_area_for_window
 from aidas.ui.bindings import bind_native_callback, unbind_callback
@@ -25,12 +24,10 @@ class DirectoryCompletion:
         self.entry = entry
         self.target = getattr(entry, "_entry", entry)
         self.owner = self.target.winfo_toplevel()
-        self._anchor_widgets = set()
+        self._anchor_paths = set()
         ancestor = self.target
-        while ancestor is not None:
-            self._anchor_widgets.add(ancestor)
-            if ancestor is self.owner:
-                break
+        while ancestor is not None and ancestor is not self.owner:
+            self._anchor_paths.add(str(ancestor))
             ancestor = ancestor.master
         self._anchor_geometry = None
         self.popup = None
@@ -61,38 +58,29 @@ class DirectoryCompletion:
         if self._variable:
             self._trace_command = self.target.register(self._text_changed)
             self.target.tk.call("trace", "add", "variable", self._variable, "write", self._trace_command)
-        self._bind(self.target, "<KeyRelease>", self._key_released)
+        self._bind_entry("<KeyRelease>", self._key_released)
         for event in ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<Undo>>", "<<Redo>>"):
-            self._bind(self.target, event, self._after_edit)
-        self._bind(self.target, "<Down>", lambda _event: self._arrow(1))
-        self._bind(self.target, "<Up>", lambda _event: self._arrow(-1))
-        self._bind(self.target, "<Tab>", lambda _event: self._tab(1))
-        self._bind(self.target, "<Shift-Tab>", lambda _event: self._tab(-1))
+            self._bind_entry(event, self._after_edit)
+        self._bind_entry("<Down>", lambda _event: self._arrow(1))
+        self._bind_entry("<Up>", lambda _event: self._arrow(-1))
+        self._bind_entry("<Tab>", lambda _event: self._tab(1))
+        self._bind_entry("<Shift-Tab>", lambda _event: self._tab(-1))
         # X11 reports reverse Tab with this keysym; Windows/Aqua use Shift-Tab
         # and some supported Windows Tk builds cannot parse ISO_Left_Tab.
         if self.target.tk.call("tk", "windowingsystem") == "x11":
-            self._bind(self.target, "<ISO_Left_Tab>", lambda _event: self._tab(-1))
-        self._bind(self.target, "<Escape>", self._escape)
-        self._bind(self.target, "<FocusOut>", self._focus_out)
-        self._bind(self.target, "<Destroy>", self._target_destroyed)
-        self._bind(self.owner, "<Configure>", self._owner_changed)
-        self._bind(self.owner, "<Unmap>", self._owner_changed)
+            self._bind_entry("<ISO_Left_Tab>", lambda _event: self._tab(-1))
+        self._bind_entry("<Escape>", self._escape)
+        self._bind_entry("<FocusOut>", self._focus_out)
+        self._bind_entry("<Destroy>", self._target_destroyed)
+        # The toplevel also receives events for every descendant. Only the
+        # widget path is needed to recognize changes to the entry's ancestors.
+        for event in ("<Configure>", "<Unmap>"):
+            binding = bind_native_callback(self.owner, event, self._owner_changed, widget_path=True)
+            self._bindings.append((self.owner, event, binding))
 
-    def _bind(self, widget, event, callback):
-        if (widget is self.owner and event in {"<Configure>", "<Unmap>"}
-                and callback == self._owner_changed):
-            anchors = {str(anchor): anchor for anchor in self._anchor_widgets}
-
-            def changed(path):
-                anchor = anchors.get(path)
-                if anchor is not None:
-                    return callback(SimpleNamespace(widget=anchor))
-                return None
-
-            binding = bind_native_callback(widget, event, changed, widget_path=True)
-        else:
-            binding = widget.bind(event, callback, add="+")
-        self._bindings.append((widget, event, binding))
+    def _bind_entry(self, event, callback):
+        binding = self.target.bind(event, callback, add="+")
+        self._bindings.append((self.target, event, binding))
 
     def _cancel(self, name):
         job = getattr(self, name)
@@ -428,10 +416,10 @@ class DirectoryCompletion:
             return
         self.hide()
 
-    def _owner_changed(self, event):
-        if event.widget is self.owner:
+    def _owner_changed(self, path):
+        if path == self.owner._w:
             self.hide()
-        elif event.widget in self._anchor_widgets and self._visible():
+        elif path in self._anchor_paths and self._visible():
             if not self.entry.winfo_viewable() or self._entry_geometry() != self._anchor_geometry:
                 self.hide()
 

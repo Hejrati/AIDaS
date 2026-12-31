@@ -194,6 +194,31 @@ class CompilerPathEntryTests(unittest.TestCase):
                     self.assertEqual(view._accepted_input_folder, str(folder))
                     self.assertEqual(view.output_var.get(), str(workbook))
 
+    def test_rejected_output_preserves_input_and_the_message_for_each_view(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            selected = folder / "selected"
+            selected.mkdir()
+            for view_class, name, short_name in (
+                (Step5Frame, "Excel file", "Excel file"),
+                (Step4CompilerDialog, "compiled Excel workbook", "compiled workbook"),
+            ):
+                view = self.make_view(view_class, folder)
+                view.input_var.set(str(selected))
+                for output, title, message in (
+                    ("", "Missing output", f"Choose where to save the {name}."),
+                    ("test.csv", "Invalid output", f"The {short_name} must use the .xlsx file extension."),
+                    (str(folder / "missing" / "test.xlsx"), "Invalid output folder",
+                     f"Choose an existing folder for the {short_name}."),
+                ):
+                    with self.subTest(view=view_class.__name__, output=output):
+                        view.output_var.set(output)
+                        with mock.patch("tkinter.messagebox.showerror") as error:
+                            self.assertIsNone(view._validated_paths())
+                        error.assert_called_once_with(title, message, parent=view)
+                        self.assertEqual(view._accepted_input_folder, str(folder))
+                        self.assertEqual(view.output_var.get(), output)
+
     def test_empty_quoted_workbook_path_reports_a_missing_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary).resolve()

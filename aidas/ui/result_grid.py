@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 import tkinter.font as tkfont
 
-from PIL import Image, ImageTk
+from PIL import ImageTk
+
+from aidas.ui.result_preview import prepare_preview_image
 
 
 class ResultGridCanvas(tk.Canvas):
@@ -54,7 +56,10 @@ class ResultGridCanvas(tk.Canvas):
         self.bind("<Motion>", self._on_motion, add="+")
         self.bind("<Leave>", self._on_leave, add="+")
         self.bind("<Tab>", self._on_tab)
-        previous_action = lambda event: self._on_tab(event, reverse=True)
+
+        def previous_action(event):
+            return self._on_tab(event, reverse=True)
+
         self.bind("<Shift-Tab>", previous_action, add="+")
         try:
             self.bind("<ISO_Left_Tab>", previous_action, add="+")
@@ -126,11 +131,10 @@ class ResultGridCanvas(tk.Canvas):
     def _ensure_page(self, index):
         if index not in self._pages:
             group = self._groups[index]
-            folders = (
+            pairs = (
                 [(name.title(), folder) for name, folder in group["folders"].items()]
                 if group["sided"] else [(None, group["folders"]["result"])]
             )
-            pairs = [dict(folder=folder, title=title) for title, folder in folders]
             self._pages[index] = self._paint_page(index, pairs)
         page = self._pages[index]
         running = self._render_future and self._render_future[:2] == (index, self._generation)
@@ -152,11 +156,10 @@ class ResultGridCanvas(tk.Canvas):
         for pair_index, column, (_x, _y, width, height) in targets:
             pair = data[pair_index]
             title, source, bounds = pair["previews"][column]
-            layout = preview_layout(source.size, bounds, pair["margins"], (width, height), pair["aspect"])
-            left, top, fitted_width, fitted_height = layout
-            rgb = source if source.mode == "RGB" else source.convert("RGB")
-            bitmap = Image.new("RGB", (width, height), background)
-            bitmap.paste(rgb.resize((fitted_width, fitted_height), Image.Resampling.LANCZOS), (left, top))
+            bitmap, layout = prepare_preview_image(
+                source, (width, height), background, layout=preview_layout,
+                bounds=bounds, margins=pair["margins"], aspect=pair["aspect"],
+            )
             prepared.append(dict(image=source, bitmap=bitmap, layout=layout, bounds=bounds,
                                  margins=pair["margins"], aspect=pair["aspect"], result_title=title,
                                  side_title=pair["title"]))
@@ -243,15 +246,15 @@ class ResultGridCanvas(tk.Canvas):
         top = self._link(page, x + 3, y, page_width - 24, group["root"], None, (index, "root")) + 6
         bottom = y + page_height - 10
         pair_height = max(1, (bottom - top) / max(1, len(pairs)))
-        for pair_index, pair in enumerate(pairs):
+        for pair_index, (side_title, folder) in enumerate(pairs):
             pair_top = top + pair_index * pair_height
             pair_bottom = top + (pair_index + 1) * pair_height - 5
             left, right = x + 10, x + page_width - 10
-            if pair["title"]:
+            if side_title:
                 self.create_rectangle(left, pair_top + line_height / 2, right, pair_bottom,
                                       outline=self._palette["border"], tags=tag)
                 pair_top = self._link(page, left + 3, pair_top, right - left - 24,
-                                      pair["folder"], pair["title"], (index, pair_index, "folder")) + 4
+                                      folder, side_title, (index, pair_index, "folder")) + 4
                 left, right = left + 5, right - 5
                 pair_bottom -= 5
             column_width = (right - left) / max(1, len(self._preview_titles))
@@ -281,9 +284,12 @@ class ResultGridCanvas(tk.Canvas):
         photo = ImageTk.PhotoImage(pixels["bitmap"], master=self)
         item = self.create_image(x, y, image=photo, anchor="nw", tags=page["tag"])
         zoom_title = " — ".join(part for part in (self._groups[index]["label"], pixels["side_title"], title) if part)
-        callback = lambda: self._on_zoom(source, zoom_title)
+
+        def zoom():
+            return self._on_zoom(source, zoom_title)
+
         key = (index, preview["pair_index"], preview["column"])
-        self._add_action(page, (x, y, x + width, y + height), "preview", callback,
+        self._add_action(page, (x, y, x + width, y + height), "preview", zoom,
                          (*key, "preview"), f"Click to maximize {zoom_title}.")
         preview.update(image=source, photo=photo, item=item, layout=layout, bounds=bounds,
                        margins=pixels["margins"], aspect=pixels["aspect"], title=zoom_title)
@@ -300,7 +306,7 @@ class ResultGridCanvas(tk.Canvas):
             self.create_image(bx + button_size / 2, by + button_size / 2,
                               image=self._expand_icon, tags=page["tag"])
             self._add_action(page, (bx, by, bx + button_size, by + button_size), "expand",
-                             callback, (*key, "expand"), f"Maximize {title} preview.", background_item=button)
+                             zoom, (*key, "expand"), f"Maximize {title} preview.", background_item=button)
 
     def _action_at(self, x, y):
         x, y = self.canvasx(x), self.canvasy(y)
@@ -350,22 +356,20 @@ class ResultGridCanvas(tk.Canvas):
             self.itemconfigure(self._hover_background, fill=self._palette["button"])
         self._hover_background = None
 
-    def _tooltip_bounds(self):
-        for page in self._pages.values():
-            for action in page["actions"]:
-                if action["key"] == self._hover_key:
-                    left, top, right, bottom = action["bounds"]
-                    x, y = self.canvasx(0), self.canvasy(0)
-                    return (max(0, left - x), max(0, top - y),
-                            min(self.winfo_width(), right - x), min(self.winfo_height(), bottom - y))
-        return None
+    def _action_for_key(self, key):
+        # Every action key starts with its page index. Scrolling may have evicted that page.
+        if key is None or key[0] not in self._pages:
+            return None
+        return next((action for action in self._pages[key[0]]["actions"] if action["key"] == key), None)
 
-    def _focused_action(self):
-        for page in self._pages.values():
-            for action in page["actions"]:
-                if action["key"] == self._focus_key:
-                    return action
-        return None
+    def _tooltip_bounds(self):
+        action = self._action_for_key(self._hover_key)
+        if action is None:
+            return None
+        left, top, right, bottom = action["bounds"]
+        x, y = self.canvasx(0), self.canvasy(0)
+        return (max(0, left - x), max(0, top - y),
+                min(self.winfo_width(), right - x), min(self.winfo_height(), bottom - y))
 
     def _focus_action(self, action):
         self._focus_key = action["key"]
@@ -379,19 +383,19 @@ class ResultGridCanvas(tk.Canvas):
 
     def _draw_focus(self):
         self.delete("keyboard-focus")
-        action = self._focused_action()
+        action = self._action_for_key(self._focus_key)
         if action is not None and self.focus_get() is self:
             left, top, right, bottom = action["bounds"]
             self.create_rectangle(left - 1, top - 1, right + 1, bottom + 1,
                                   outline=self._palette["link"], dash=(2, 2), tags="keyboard-focus")
 
     def _on_focus_in(self, _event=None):
-        if self._focused_action() is None and self._visible_pages:
+        if self._action_for_key(self._focus_key) is None and self._visible_pages:
             self._focus_key = self._pages[min(self._visible_pages)]["actions"][0]["key"]
         self._draw_focus()
 
     def _on_tab(self, _event=None, reverse=False):
-        action = self._focused_action()
+        action = self._action_for_key(self._focus_key)
         if action is None:
             if self._visible_pages:
                 actions = self._pages[max(self._visible_pages) if reverse else min(self._visible_pages)]["actions"]
@@ -416,7 +420,7 @@ class ResultGridCanvas(tk.Canvas):
 
     def _activate_focused(self, _event=None):
         self._dismiss_hover()
-        action = self._focused_action()
+        action = self._action_for_key(self._focus_key)
         if action is not None:
             action["callback"]()
         return "break"

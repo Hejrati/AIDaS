@@ -24,6 +24,7 @@ from aidas.ui.theme import (
     configure_ttk_styles,
     get_interface_mode,
     refresh_interface_widgets,
+    resolve_color,
 )
 from aidas.utils.ui_layout import COLORS, LAYOUT, workspace_sidebar_width
 
@@ -682,6 +683,8 @@ def apply_app_icon_to(window):
                 pass
 
     apply_stored_icon()
+    if not isinstance(window, (ctk.CTk, ctk.CTkToplevel)):
+        return
     try:
         # CTkToplevel schedules its stock icon shortly after construction.
         # Reapply the application icon afterward so it cannot overwrite AIDaS.
@@ -706,11 +709,14 @@ class HoverToolTip:
         "<<AIDaSThemeChanged>>",
     )
 
-    def __init__(self, widget, text, *, wraplength=320, anchor_bounds=None):
+    def __init__(self, widget, text, *, wraplength=320, anchor_bounds=None,
+                 background=None, text_color=None):
         self.widget = widget
         self._text = str(text or "")
         self._wraplength = wraplength
         self._anchor_bounds = anchor_bounds
+        self._background = background or COLOR_PAIRS["menu_surface"]
+        self._text_color = text_color or COLOR_PAIRS["menu_text"]
         self.tipwindow = None
         self._show_after_id = None
         self._pointer_after_id = None
@@ -803,13 +809,13 @@ class HoverToolTip:
         tw.withdraw()
         tw.wm_overrideredirect(True)
         tw.transient(self.widget.winfo_toplevel())
-        tw.configure(background=COLORS.menu_surface)
+        tw.configure(background=resolve_color(self._background))
         try:
             tw.attributes("-topmost", True)
         except tk.TclError:
             pass
 
-        shell = PopupPanel(tw)
+        shell = PopupPanel(tw, bg_color=self._background, fg_color=self._background)
         shell.pack(fill="both", expand=True)
         ctk.CTkLabel(
             shell,
@@ -819,7 +825,7 @@ class HoverToolTip:
             anchor="w",
             wraplength=self._wraplength,
             fg_color="transparent",
-            text_color=COLOR_PAIRS["menu_text"],
+            text_color=self._text_color,
             font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size),
         ).pack(padx=10, pady=6)
 
@@ -1274,7 +1280,7 @@ class CollapsibleSection(ctk.CTkFrame):
     HEADER_HEIGHT = 36
     INDICATOR_SIZE = 12
 
-    def __init__(self, parent, title, *, padding=3, expanded=True):
+    def __init__(self, parent, title, *, padding=3, body_bottom_padding=None, expanded=True):
         super().__init__(
             parent,
             fg_color=COLOR_PAIRS["surface"],
@@ -1321,7 +1327,9 @@ class CollapsibleSection(ctk.CTkFrame):
             fg_color="transparent",
             corner_radius=0,
         )
-        self.body.pack(fill="both", expand=True, padx=padding, pady=(1, padding))
+        if body_bottom_padding is None:
+            body_bottom_padding = padding
+        self.body.pack(fill="both", expand=True, padx=padding, pady=(1, body_bottom_padding))
         self._sync_header()
 
     def toggle(self):
@@ -1564,7 +1572,7 @@ class SidebarStepFrame(ctk.CTkFrame):
         self.workspace.bind("<Button-1>", self._lock_sidebar_sash, add="+")
         self.workspace.bind("<B1-Motion>", self._lock_sidebar_sash, add="+")
         self.workspace.bind("<ButtonRelease-1>", self._lock_sidebar_sash, add="+")
-        self.after_idle(self._apply_workspace_layout)
+        self._queue_workspace_layout()
 
         return self.ctrl, self.content
 
@@ -1588,7 +1596,23 @@ class SidebarStepFrame(ctk.CTkFrame):
         if event.width == self._last_workspace_width and not scale_changed:
             return
         self._last_workspace_width = event.width
-        self.after_idle(self._apply_workspace_layout)
+        self._queue_workspace_layout()
+
+    def _queue_workspace_layout(self):
+        if self.__dict__.get("_workspace_layout_job") is not None:
+            return
+
+        def layout():
+            self._workspace_layout_job = None
+            self._apply_workspace_layout()
+
+        self._workspace_layout_job = self.after_idle(layout)
+
+    def destroy(self):
+        job = self.__dict__.pop("_workspace_layout_job", None)
+        if job is not None:
+            self.after_cancel(job)
+        super().destroy()
 
     def _sync_scaled_layout_values(self):
         """Keep fixed pane measurements visually stable across monitor DPI levels."""
@@ -1614,7 +1638,7 @@ class SidebarStepFrame(ctk.CTkFrame):
 
         try:
             if self.workspace.identify(event.x, event.y):
-                self.after_idle(self._apply_workspace_layout)
+                self._queue_workspace_layout()
                 return "break"
         except tk.TclError:
             pass
@@ -1645,17 +1669,38 @@ class SidebarStepFrame(ctk.CTkFrame):
                 self.workspace.paneconfigure(self.sidebar_shell, minsize=sidebar_floor)
                 self.workspace.paneconfigure(self.content_shell, minsize=content_floor)
                 self._pane_minima = pane_minima
-                self.after_idle(self._apply_workspace_layout)
+                self._queue_workspace_layout()
                 return
             self.workspace.sash_place(0, sidebar_width, 0)
         except tk.TclError:
             return
 
-    def add_sidebar_section(self, title, *, padding=None, **pack_options):
+    def add_sidebar_footer(self):
+        """Reserve space below the scrolling controls, aligned with the status bar."""
+        # Use CTk for the outer margins so they scale with the status bar on every tab.
+        footer = ctk.CTkFrame(self.sidebar_shell, fg_color="transparent", corner_radius=0)
+        footer.pack(
+            side="bottom",
+            fill="x",
+            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
+            pady=(0, LAYOUT.space_sm),
+            before=self.sidebar,
+        )
+        return footer
+
+    def pack_footer_action(self, button):
+        """Place the final action below a full-width divider with equal gaps."""
+        self.footer_separator = ttk.Separator(button.master, orient="horizontal")
+        self.footer_separator.pack(fill="x", pady=LAYOUT.space_xs)
+        button.pack(fill="x", padx=2)
+
+    def add_sidebar_section(self, title, *, padding=None, body_bottom_padding=None, **pack_options):
         """Add a collapsible section to the standard sidebar."""
         if padding is None:
             padding = self.SECTION_PADDING
-        section = CollapsibleSection(self.ctrl, title, padding=padding)
+        section = CollapsibleSection(
+            self.ctrl, title, padding=padding, body_bottom_padding=body_bottom_padding,
+        )
         options = dict(self.SECTION_PACK)
         options.update(pack_options)
         section.pack(**options)

@@ -29,7 +29,9 @@ class UIImageOwnershipTests(unittest.TestCase):
             self.skipTest(f"Tk is unavailable: {exc}")
         self.addCleanup(self.first_root.destroy)
         self.first_root.withdraw()
-        self.owner = tk.Tk()
+        # Match the app's root so destroying the owner cancels CTk's theme
+        # and DPI timers before the next test starts a Tk event loop.
+        self.owner = ctk.CTk()
         self.addCleanup(self.owner.destroy)
         self.owner.withdraw()
         self.assertIsNot(tk._default_root, self.owner)

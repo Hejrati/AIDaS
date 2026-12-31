@@ -12,8 +12,9 @@ import customtkinter as ctk
 
 from aidas.steps.step5_compile import DEFAULT_OUTPUT_FILENAME, Step5Frame
 from aidas.ui.measurement_tree import MeasurementDirectoryTree
-from aidas.ui.theme import apply_appearance_mode, get_interface_mode, set_interface_mode
+from aidas.ui.theme import COLOR_PAIRS, apply_appearance_mode, get_interface_mode, set_interface_mode
 from aidas.utils.ui_layout import LAYOUT, workspace_sidebar_width
+from aidas.utils.ui_utils import _compile_icon_image
 
 
 class _QuietRoot(ctk.CTk):
@@ -110,6 +111,16 @@ class Step5LayoutTests(unittest.TestCase):
             self.root.update_idletasks()
         configure.assert_not_called()
         self._assert_description_fits()
+
+    def test_step5_compile_button_uses_dedicated_compile_icon(self):
+        self.assertIsInstance(self.frame.directory_view, MeasurementDirectoryTree)
+        for icon, token in (
+            (self.frame.run_button_icon, "on_primary"),
+            (self.frame.run_button_disabled_icon, "disabled_text"),
+        ):
+            for key, color in zip(("light_image", "dark_image"), COLOR_PAIRS[token]):
+                image = icon.cget(key)
+                self.assertEqual(image.tobytes(), _compile_icon_image(color, image.width).tobytes())
 
     def test_handoff_only_prepares_fields_and_the_existing_button_starts_compilation(self):
         frame = self.frame

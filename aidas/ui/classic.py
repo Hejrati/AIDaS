@@ -83,7 +83,7 @@ class ClassicApplicationMenu:
         self.help_menu = tk.Menu(self.menubar, tearoff=0)
         self._appearance_entry_indices: list[int] = []
 
-        self.file_menu.add_command(label="Open E2E...", command=browse_e2e_command)
+        self.file_menu.add_command(label="Open E2E or SDB...", command=browse_e2e_command)
         self.file_menu.add_command(
             label="Browse SDB Parent Directory",
             command=browse_sdb_command,

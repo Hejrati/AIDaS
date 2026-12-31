@@ -375,7 +375,9 @@ class DirectoryCompletionInteractionTests(unittest.TestCase):
                 with self.subTest(mode=mode):
                     apply_appearance_mode(mode, root=self.root, style=ttk.Style(self.root))
                     self.root.update()
-                    expected = lambda token: resolve_color(COLOR_PAIRS[token], mode)
+                    def expected(token):
+                        return resolve_color(COLOR_PAIRS[token], mode)
+
                     self.assertEqual(controller.popup.cget("background"), expected("menu_surface"))
                     self.assertEqual(controller.listbox.cget("background"), expected("menu_surface"))
                     self.assertEqual(controller.listbox.cget("foreground"), expected("menu_text"))

@@ -133,15 +133,41 @@ class StepWorkerDispatchTests(unittest.TestCase):
         frame._start_worker_dispatch(worker, missing)
         return frame, missing
 
+    def test_finished_dispatch_releases_fallback_state_even_without_a_new_run(self):
+        import weakref
+
+        for frame_type in (Step2Frame, Step3Frame):
+            for outcome in ("success", "cancel", "missing"):
+                with self.subTest(step=frame_type.__name__, outcome=outcome):
+                    frame, _ = self._frame(frame_type)
+                    # The fallback can capture a complete copy of the current image.
+                    state = threading.Event()
+                    ref = weakref.ref(state)
+                    frame._worker_ui_missing = lambda captured=state: captured.set()
+                    del state
+                    if outcome == "success":
+                        frame._worker_ui_events.put((lambda: None, True))
+                        frame._poll_worker_dispatch()
+                    elif outcome == "cancel":
+                        frame._stop_worker_dispatch()
+                    else:
+                        for _ in range(5):
+                            frame._poll_worker_dispatch()
+                    self.assertIsNone(ref())
+
     def test_background_delivery_is_main_thread_only_and_terminal_is_delivered_once(self):
         for frame_type in (Step2Frame, Step3Frame):
             with self.subTest(step=frame_type.__name__):
                 delivered = []
-                callback = lambda: delivered.append(threading.get_ident())
+
+                def callback():
+                    delivered.append(threading.get_ident())
+
                 def publish():
                     frame._post_worker_ui(callback)
                     frame._post_worker_ui(callback, terminal=True)
                     frame._post_worker_ui(callback, terminal=True)
+
                 worker = threading.Thread(target=publish)
                 frame, missing = self._frame(frame_type, worker=worker)
                 worker.start()
@@ -185,6 +211,33 @@ class StepWorkerDispatchTests(unittest.TestCase):
                 self.assertIsNone(frame._worker_ui_poll_after_id)
                 missing.assert_not_called()
                 self.assertEqual(frame.after.call_count, 1)
+
+    def test_only_flattening_accepts_progress_from_its_own_pool_threads(self):
+        for frame_type in (Step2Frame, Step3Frame):
+            with self.subTest(step=frame_type.__name__):
+                frame, missing = self._frame(frame_type, alive=True)
+                callback = mock.Mock()
+                thread = threading.Thread(target=frame._post_worker_ui, args=(callback,))
+                thread._aidas_worker_ui_dispatch = frame._worker_ui_dispatch
+                thread.start()
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                callback.assert_not_called()
+                frame._poll_worker_dispatch()
+                self.assertEqual(callback.call_count, int(frame_type is Step3Frame))
+                missing.assert_not_called()
+
+    def test_callback_that_stops_dispatch_discards_remaining_events(self):
+        for frame_type in (Step2Frame, Step3Frame):
+            with self.subTest(step=frame_type.__name__):
+                frame, missing = self._frame(frame_type)
+                stale = mock.Mock()
+                frame._worker_ui_events.put((frame._stop_worker_dispatch, False))
+                frame._worker_ui_events.put((stale, True))
+                frame._poll_worker_dispatch()
+                stale.assert_not_called()
+                missing.assert_not_called()
+                self.assertIsNone(frame._worker_ui_poll_after_id)
 
     def test_r_pool_progress_keeps_its_coordinators_dispatch_context(self):
         frame = Step3Frame.__new__(Step3Frame)

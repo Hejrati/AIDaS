@@ -10,12 +10,45 @@ import unittest
 from unittest import mock
 
 from aidas.core.config import Config
-from aidas.steps.step3_flatten import RBatchSelectionPanel, RSetupWizard, Step3Frame
+from aidas.steps.step3_flatten import RBatchSelectionPanel, RBatchSelectionTable, RSetupWizard, Step3Frame
 from aidas.utils.filesystem import DirectoryScanLimitExceeded
 from aidas.utils.worker_polling import WorkerCompletionGuard
 
 
 class Step3ScanLifecycleTests(unittest.TestCase):
+    def test_destroy_cancels_both_scrollbar_and_column_resize_callbacks(self):
+        table = RBatchSelectionTable.__new__(RBatchSelectionTable)
+        table._xscroll_after_id = None
+        table._column_resize_after_id = None
+        table.after_idle = mock.Mock(side_effect=["scrollbar", "resize"])
+        table.after_cancel = mock.Mock()
+        table._schedule_xscroll_visibility_update()
+        table._column_resize_active = True
+        table._on_tree_button_release()
+
+        with mock.patch("tkinter.ttk.Frame.destroy"):
+            table.destroy()
+        self.assertCountEqual(table.after_cancel.call_args_list, [mock.call("resize"), mock.call("scrollbar")])
+
+    def test_rapid_separator_releases_apply_the_latest_widths_once_per_idle_turn(self):
+        table = RBatchSelectionTable.__new__(RBatchSelectionTable)
+        table._column_resize_after_id = None
+        table.after_idle = mock.Mock(return_value="resize")
+        table._current_column_widths = mock.Mock(return_value={"folder": 550})
+        table._apply_manual_columns_to_view = mock.Mock()
+        table._schedule_xscroll_visibility_update = mock.Mock()
+        for width in (450, 500):
+            table._resize_start_widths = {"folder": width}
+            table._column_resize_active = True
+            table._on_tree_button_release()
+        table.after_idle.assert_called_once()
+        table.after_idle.call_args.args[0]()
+        self.assertEqual(table._manual_column_widths, {"folder": 550})
+        table._apply_manual_columns_to_view.assert_called_once_with()
+        table._column_resize_active = True
+        table._on_tree_button_release()
+        self.assertEqual(table.after_idle.call_count, 2)
+
     def test_folder_picker_persists_each_selection_across_restarts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

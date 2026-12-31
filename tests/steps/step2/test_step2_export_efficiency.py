@@ -16,6 +16,7 @@ from aidas.steps.step2_annotate import (
     Step2Frame,
     _polyline_pixels,
     _resize_to_standard_format,
+    _resize_volume_to_shape,
 )
 
 
@@ -94,6 +95,39 @@ def _legacy_marked_volume(frame, *, current=False):
                     marked[mask] = np.uint8(value)
     volume = np.stack([marked] * max(1, int(target_slices)), axis=0).astype(np.uint8, copy=False)
     return _resize_to_standard_format(volume)
+
+
+class Step2VolumeSamplingTests(unittest.TestCase):
+    def test_standard_output_preserves_rows_and_signed_intensities_and_pads_slices(self):
+        source = np.array([[[-32768, 0, 32767], [130, -100, 1]]], dtype=np.int16)
+        source.setflags(write=False)
+        result = _resize_to_standard_format(source)
+
+        self.assertEqual(result.shape, (2, 2, 2133))
+        self.assertEqual(result.dtype, np.int16)
+        np.testing.assert_array_equal(result[0], np.repeat(source[0], 711, axis=1))
+        np.testing.assert_array_equal(result[1], 0)
+
+    def test_exact_shape_uses_floor_sampling_and_drops_surplus_slices(self):
+        source = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)[:, :, ::-1]
+        result = _resize_volume_to_shape(source, (1, 2, 5))
+        expected = np.array([[[2, 2, 1, 1, 0], [5, 5, 4, 4, 3]]], dtype=np.uint8)
+        np.testing.assert_array_equal(result, expected, strict=True)
+
+    def test_unchanged_dimensions_return_independent_writable_copies(self):
+        source = np.zeros((2, 3, 2133), dtype=np.uint8)
+        source.setflags(write=False)
+        for result in (_resize_to_standard_format(source), _resize_volume_to_shape(source, source.shape)):
+            self.assertFalse(np.shares_memory(result, source))
+            self.assertTrue(result.flags.writeable)
+            np.testing.assert_array_equal(result, source, strict=True)
+
+    def test_non_volume_inputs_are_rejected_before_sampling(self):
+        source = np.zeros((5, 8), dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "Expected 3-D volume"):
+            _resize_to_standard_format(source)
+        with self.assertRaisesRegex(ValueError, "Expected 3-D volume"):
+            _resize_volume_to_shape(source, (2, 5, 8))
 
 
 class Step2ExportEfficiencyTests(unittest.TestCase):

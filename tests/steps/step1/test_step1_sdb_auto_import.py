@@ -527,7 +527,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         multiple.write_bytes(original)
         single, single_words = self._native_source("single")
         frame = self._frame(height=1200, offset=2)
-        frame.read_only_warning = Mock()
+        frame.sdb_warning = Mock()
         directory_end = 140 + 44 * len(chunks)
         boundaries = list(accumulate(
             (60 + len(chunk["payload"]) for chunk in chunks), initial=directory_end,
@@ -567,11 +567,11 @@ class Step1SdbAutoImportTests(unittest.TestCase):
             self.assertIsNone(frame._sdb_preview)
             self.assertTrue(frame._is_read_only_preview())
             self.assertEqual(frame.current_file, str(multiple))
-            warning_widget = frame.read_only_warning
-            warning_widget.place.assert_called_once()
-            warning = warning_widget.configure.call_args.kwargs["text"].casefold()
-            self.assertRegex(warning, r"read[ -]only")
-            self.assertRegex(warning, r"(?:multiple|\b3\b).*(?:scan|retin)")
+            warning_widget = frame.sdb_warning
+            warning_widget.show.assert_called_once()
+            title, warning = warning_widget.show.call_args.args
+            self.assertEqual(title, "Read-only preview")
+            self.assertIn("3 OCT scans", warning)
             np.testing.assert_array_equal(frame.image_canvas.get_image(), preview_pixels)
             self.assertFalse(frame.image_canvas.roi_enabled)
             self.assertIsNone(frame._source_roi)
@@ -707,13 +707,14 @@ class Step1SdbAutoImportTests(unittest.TestCase):
             oct_chunk(width, height, shifted, slice_id=0), oct_chunk(width, height, shifted, slice_id=1),
         ]))
         frame = self._frame()
-        frame.read_only_warning = Mock()
+        frame.sdb_warning = Mock()
         self.assertFalse(frame._open_raw(str(path)))
         frame.sdb_preview_continue_btn.pack.assert_not_called()
         message = frame.sdb_preview_prompt_message.configure.call_args.kwargs["text"]
         self.assertIn("horizontal shift was detected in 2 of those scans", message)
         self.assertTrue(frame._resolve_sdb_preview(True))
-        banner = frame.read_only_warning.configure.call_args.kwargs["text"]
+        title, banner = frame.sdb_warning.show.call_args.args
+        self.assertEqual(title, "Read-only preview")
         self.assertIn("2 OCT scans · Horizontal shift detected", banner)
 
     def test_intact_vertical_positions_and_centered_padding_stay_editable(self):
@@ -830,7 +831,7 @@ class Step1SdbAutoImportTests(unittest.TestCase):
         for source, direction in cases:
             with self.subTest(source=source.name):
                 frame = self._frame()
-                frame.read_only_warning = Mock()
+                frame.sdb_warning = Mock()
                 frame._on_batch_segment_folders = Mock()
                 expected = read_sdb_view(source, detect_sdb_image(source)).pixels
                 with (
@@ -861,8 +862,8 @@ class Step1SdbAutoImportTests(unittest.TestCase):
                     load_saved.assert_not_called()
                     write.assert_not_called()
 
-                warning = frame.read_only_warning.configure.call_args.kwargs["text"].casefold()
-                self.assertRegex(warning, r"read[ -]only")
+                title, warning = frame.sdb_warning.show.call_args.args
+                self.assertEqual(title, "Read-only preview")
                 self.assertIn(f"shifted to the {direction}", warning)
 
     def test_cancelling_lateral_shift_preview_restores_editable_vertical_scan(self):

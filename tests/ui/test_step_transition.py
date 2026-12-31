@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
+import customtkinter as ctk
+
 from aidas.app import AIDaSApp
 from aidas.ui.step_transition import StepTransition
 from aidas.ui.components import AppButton
@@ -76,7 +78,8 @@ class StepTransitionUITests(unittest.TestCase):
     def setUp(self):
         self.root = None
         try:
-            self.root = tk.Tk()
+            # Match the application's root so CTk cleans up badge theme and DPI callbacks.
+            self.root = ctk.CTk()
             self.root.withdraw()
             self.root.attributes("-alpha", 0)
             self.root.geometry("640x400+10000+10000")
@@ -132,7 +135,7 @@ class StepTransitionUITests(unittest.TestCase):
         self.root.update()
         self.assertTrue(strip.winfo_viewable())
         self.assertEqual(len(strip.circles), 5)
-        self.assertEqual(strip.workflow_progress_label.cget("text"), "Step 1 of 5: Load & Crop")
+        self.assertEqual(strip.workflow_progress_label.cget("text"), "Step 1 of 5: Load and Crop .SDB")
         self.root._workflow_completed_steps = {1}
         self.root._workflow_active_step = 2
         self.root._sync_workflow_progress_strip()
@@ -238,6 +241,23 @@ class StepTransitionUITests(unittest.TestCase):
         self.assertIsNone(transition._on_complete)
         old_landed.assert_not_called()
         new_landed.assert_not_called()
+
+    def test_restarting_and_destroying_preserves_progress_strip_bindings(self):
+        strip = WorkflowProgressStrip(self.host)
+        strip.pack(fill="x")
+        self.root.update()
+        frame = strip.circles_frame
+        frame_handler = tk.Misc.bind(frame, "<Configure>", lambda event: None, add="+")
+        canvas_handler = frame._canvas.bind("<Configure>", lambda event: None, add="+")
+
+        transition = StepTransition(self.root)
+        transition.start((300, 300), strip.circles[0], 1)
+        transition.start((200, 200), strip.circles[1], 2)
+        transition.destroy()
+
+        self.assertIn(frame_handler, tk.Misc.bind(frame, "<Configure>"))
+        self.assertIn(canvas_handler, frame._canvas.bind("<Configure>"))
+        self.assertNotIn("_invalidate_target", tk.Misc.bind(frame, "<Configure>"))
 
     def test_cached_destination_updates_when_the_target_moves(self):
         holder = ttk.Frame(self.host, width=80, height=80)

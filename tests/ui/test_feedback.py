@@ -370,13 +370,21 @@ class FeedbackDialogTests(unittest.TestCase):
     def test_close_removes_scoped_wheel_bindings_and_pending_scroll(self):
         dialog = self.dialog
         tag = dialog.body._wheel_tag
+        sequences = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+        scripts = [self.root.bind_class(tag, sequence) for sequence in sequences]
+        commands = [name for name in self.root._tclCommands if any(name in script for script in scripts)]
+        self.assertEqual(len(commands), len(sequences))
         global_wheel = self.root.bind_all("<MouseWheel>")
         dialog.description._textbox.event_generate("<MouseWheel>", delta=-120)
         timer = dialog.body._wheel_after_id
         self.assertIsNotNone(timer)
         dialog.destroy()
         self.assertNotIn(timer, self.root.tk.call("after", "info"))
-        self.assertEqual(self.root.bind_class(tag, "<MouseWheel>"), "")
+        for sequence in sequences:
+            self.assertEqual(self.root.bind_class(tag, sequence), "")
+        for command in commands:
+            self.assertFalse(self.root.tk.call("info", "commands", command))
+            self.assertNotIn(command, self.root._tclCommands)
         self.assertEqual(self.root.bind_all("<MouseWheel>"), global_wheel)
         self.root.update()
 

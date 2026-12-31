@@ -44,6 +44,9 @@ class _TabModel:
         return self.labels[page_id] if tooltip is None else tooltip
 
     def resolve(self, tab: object) -> str:
+        # Batch updates pass the stable widget paths returned by tabs().
+        if isinstance(tab, str) and tab != "current" and tab in self.pages:
+            return tab
         for page_id, page in self.pages.items():
             if tab is page:
                 return page_id
@@ -363,10 +366,6 @@ class ClosableTabView(ctk.CTkFrame):
             add="+",
         )
         self._size_tab(page_id)
-        self._bind_horizontal_scroll(tab_frame)
-        self._bind_horizontal_scroll(title_button)
-        self._bind_horizontal_scroll(close_button)
-        self._bind_horizontal_scroll(bottom_join)
         for widget in (tab_frame, bottom_join):
             widget.bind(
                 "<Button-1>",
@@ -374,6 +373,7 @@ class ClosableTabView(ctk.CTkFrame):
                 add="+",
             )
         for widget in (tab_frame, title_button, close_button, bottom_join):
+            self._bind_horizontal_scroll(widget)
             widget.bind(
                 "<Enter>",
                 lambda event, tab_id=page_id, is_close=widget is close_button: self._on_tab_enter(tab_id, event, is_close=is_close),

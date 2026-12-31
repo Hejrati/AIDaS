@@ -295,14 +295,28 @@ def _assert_crop_split_button_geometry(step):
     )
 
 
+def _footer_geometry(step, button, upper_button):
+    """Check the actual divider gaps and capture both bounds for tab comparisons."""
+    divider = step.footer_separator
+    assert divider.master is button.master
+    assert button.master.master is step.sidebar_shell
+    assert divider.winfo_ismapped() and button.winfo_ismapped()
+    assert button.winfo_rooty() - (divider.winfo_rooty() + divider.winfo_height()) == LAYOUT.space_xs
+    if upper_button is not None:
+        assert divider.winfo_rooty() - (upper_button.winfo_rooty() + upper_button.winfo_height()) == LAYOUT.space_xs
+    return tuple(
+        (widget.winfo_rootx(), widget.winfo_rooty(), widget.winfo_width(), widget.winfo_height())
+        for widget in (divider, button)
+    )
+
+
 def _assert_step1_sidebar_actions_visible(step, width, height):
     """Guard the fixed Step 1 handoff footer at each window size."""
 
     assert step.step_actions_footer.master is step.sidebar_shell, (
         "Step 1 workflow actions are not attached to the fixed sidebar shell."
     )
-    assert step.step_actions_frame.master is step.step_actions_footer
-    assert step.batch_segment_cropped_btn.master is step.step_actions_frame
+    assert step.batch_segment_cropped_btn.master is step.step_actions_footer
 
     shell_left = step.sidebar_shell.winfo_rootx()
     shell_top = step.sidebar_shell.winfo_rooty()
@@ -310,7 +324,6 @@ def _assert_step1_sidebar_actions_visible(step, width, height):
     shell_bottom = shell_top + step.sidebar_shell.winfo_height()
     for name, widget in (
         ("footer", step.step_actions_footer),
-        ("action row", step.step_actions_frame),
         ("Go to Step 2", step.batch_segment_cropped_btn),
     ):
         assert widget.winfo_ismapped(), (
@@ -432,7 +445,7 @@ def _assert_step2_sidebar_actions_visible(step, width, height):
     assert step.saved_buttons_frame.master is step.step_actions_footer
     assert step.saved_button.master is step.saved_buttons_frame
     assert step.save_all_button.master is step.saved_buttons_frame
-    assert step.continue_to_step3_button.master is step.saved_buttons_frame
+    assert step.continue_to_step3_button.master is step.step_actions_footer
 
     shell_left = step.sidebar_shell.winfo_rootx()
     shell_top = step.sidebar_shell.winfo_rooty()
@@ -719,13 +732,29 @@ def _run_smoke(interface_mode="Modern") -> int:
                 )
                 assert app.step1.crop_btn.cget("corner_radius") > 0
 
+        footer_buttons = (
+            (app.pre_analysis.continue_btn, app.pre_analysis.convert_btn),
+            (app.step1.batch_segment_cropped_btn, None),
+            (app.step2.continue_to_step3_button, app.step2.saved_button),
+            (app.step3.continue_to_step4_button, None),
+            (app.step4.continue_to_step5_button, app.step4.build_stacks_button),
+            (app.step5.run_button, None),
+        )
         for width, height in WINDOW_SIZES:
             app.geometry(f"{width}x{height}")
             app.update()
+            expected_footer = None
             for step_number, step in enumerate(steps):
                 app.notebook.select(step)
                 app.update()
 
+                footer = _footer_geometry(step, *footer_buttons[step_number])
+                if expected_footer is None:
+                    expected_footer = footer
+                assert footer == expected_footer, (
+                    f"Step {step_number} footer moved at {width}x{height}: "
+                    f"{footer} instead of {expected_footer}."
+                )
                 workspace_width = step.workspace.winfo_width()
                 sidebar_width = step.sidebar_shell.winfo_width()
                 content_width = step.content_shell.winfo_width()

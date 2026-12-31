@@ -79,6 +79,23 @@ class DataViewOptimizationTests(unittest.TestCase):
             details.assert_not_called()
         self.assertEqual((tree._detail_x, tree._content_width), expected)
 
+    def test_folder_toggles_read_filter_once_and_keep_unchanged_summary(self):
+        tree = self.tree()
+        root = tree._inventory.root
+        folders = tuple(self.inventory(f"Study-{index}").root for index in range(20))
+        parent = DirectoryNode(root.path, root.name, "folder", root.detail, folders, excel_files=400)
+        tree._inventory = DirectoryInventory(parent, 400, 0, 0, 0, ())
+        tree._rebuild_rows()
+        self.assertEqual(len(tree._rows), 421)
+        with patch.object(tree.summary_var, "set", wraps=tree.summary_var.set) as writes, \
+                patch.object(tree.hide_other_files_var, "get", wraps=tree.hide_other_files_var.get) as reads:
+            tree.collapse_all()
+            self.assertEqual(len(tree._rows), 21)
+            tree.expand_all()
+            self.assertEqual(len(tree._rows), 421)
+            self.assertEqual(reads.call_count, 2)
+            writes.assert_not_called()
+
     def test_font_and_dpi_changes_remeasure_text_before_computing_scroll_width(self):
         tree = self.tree()
         tree._rebuild_rows()

@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from aidas.app import AIDaSApp
+from aidas.ui.scrolling import DeferredScrollableFrame
 from aidas.ui.tutorial import (
     TUTORIAL_PAGES,
     TutorialDialog,
@@ -14,22 +15,24 @@ from aidas.ui.tutorial import (
     _WorkflowPipeline,
     tutorial_page_index_for_step,
 )
+from aidas.ui.windowing import centered_logical_geometry, physical_window_size
 
 
 class TutorialContentTests(unittest.TestCase):
     def test_tutorial_has_overview_and_one_ordered_page_per_workflow_step(self):
         self.assertEqual(
             [page.key for page in TUTORIAL_PAGES],
-            ["overview", "step1", "step2", "step3", "step4", "step5"],
+            ["overview", "step0", "step1", "step2", "step3", "step4", "step5"],
         )
         self.assertEqual(
             [page.step_index for page in TUTORIAL_PAGES],
-            [None, 0, 1, 2, 3, 4],
+            [None, -1, 0, 1, 2, 3, 4],
         )
         self.assertEqual(
-            [tutorial_page_index_for_step(index) for index in range(5)],
-            [1, 2, 3, 4, 5],
+            [tutorial_page_index_for_step(index) for index in range(-1, 5)],
+            [1, 2, 3, 4, 5, 6],
         )
+        self.assertEqual(tutorial_page_index_for_step(-2), 0)
         self.assertEqual(tutorial_page_index_for_step(99), 0)
         self.assertEqual(tutorial_page_index_for_step("not-a-step"), 0)
 
@@ -58,6 +61,18 @@ class TutorialContentTests(unittest.TestCase):
                             for point in group
                         )
                     )
+
+    def test_pre_analysis_explains_optional_conversion_and_existing_sdb_route(self):
+        page = TUTORIAL_PAGES[tutorial_page_index_for_step(-1)]
+        self.assertEqual(page.navigation_label, "Step 0 - E2E pre-analysis")
+        text = self._page_text("step0")
+        for token in (
+            "optional", "Heidelberg", "folder button", "upper list", "lower list", "Series ID", "slider", "Infrared + OCT",
+            "Convert to SDB", ".sdb", "Saved and verified", "Go to Step 1",
+            "1 Load and Crop .SDB", "Preview only",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
 
     def test_step1_copy_matches_live_crop_queue_and_outputs(self):
         text = self._page_text("step1")
@@ -220,23 +235,6 @@ class TutorialNavigationTests(unittest.TestCase):
         dialog.close.assert_called_once_with()
         self.assertEqual(calls, [2])
 
-    def test_dialog_has_scroll_keyboard_close_and_fixed_footer_actions(self):
-        source = inspect.getsource(TutorialDialog)
-        self.assertIn("CTkScrollableFrame", source)
-        self.assertIn('self.bind("<Escape>"', source)
-        self.assertIn('self.bind("<Alt-Left>"', source)
-        self.assertIn('self.bind("<Alt-Right>"', source)
-        self.assertNotIn("self.back_button", source)
-        self.assertNotIn("self.next_button", source)
-        self.assertIn("self.close_button", source)
-        self.assertIn("self.open_step_button", source)
-        self.assertIn("self.resizable(True, True)", source)
-        self.assertIn("work_area_bounds", source)
-        self.assertIn("MAX_SCREEN_FRACTION", source)
-        self.assertIn("logical_window_size(self, int(event.width), 1)", source)
-        self.assertIn("_schedule_modal_activation", source)
-        self.assertIn("_WorkflowPipeline", source)
-
     def test_show_page_synchronizes_content_buttons_and_scroll_position(self):
         dialog = TutorialDialog.__new__(TutorialDialog)
         dialog._page_index = 0
@@ -246,14 +244,14 @@ class TutorialNavigationTests(unittest.TestCase):
         dialog.open_step_button = mock.Mock()
         dialog._schedule_scrollbar_sync = mock.Mock()
         canvas = mock.Mock()
-        dialog.content_scroll = SimpleNamespace(_parent_canvas=canvas)
+        dialog.content_scroll = SimpleNamespace(viewport=canvas)
 
         dialog.show_page(tutorial_page_index_for_step(2))
 
         self.assertEqual(dialog.current_page.key, "step3")
         dialog._render_page.assert_called_once_with(dialog.current_page)
         dialog.page_indicator.configure.assert_called_once_with(
-            text=f"  4 of {len(TUTORIAL_PAGES)}  "
+            text=f"  5 of {len(TUTORIAL_PAGES)}  "
         )
         dialog.open_step_button.configure.assert_called_once_with(text="Open Step 3")
         dialog.open_step_button.grid.assert_called_once_with()
@@ -333,8 +331,8 @@ class TutorialNavigationTests(unittest.TestCase):
         scrollbar = mock.Mock()
         scrollbar.winfo_manager.return_value = "grid"
         dialog.content_scroll = SimpleNamespace(
-            _parent_canvas=canvas,
-            _scrollbar=scrollbar,
+            viewport=canvas,
+            scrollbar=scrollbar,
         )
 
         dialog._sync_content_scrollbar()
@@ -354,8 +352,8 @@ class TutorialNavigationTests(unittest.TestCase):
         scrollbar = mock.Mock()
         scrollbar.winfo_manager.return_value = ""
         dialog.content_scroll = SimpleNamespace(
-            _parent_canvas=canvas,
-            _scrollbar=scrollbar,
+            viewport=canvas,
+            scrollbar=scrollbar,
         )
 
         dialog._sync_content_scrollbar()
@@ -374,6 +372,35 @@ class WorkflowPipelineTests(unittest.TestCase):
             self.skipTest(str(exc))
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
+
+    def test_dialog_has_scroll_keyboard_close_and_fixed_footer_actions(self):
+        with (
+            mock.patch("aidas.ui.tutorial.work_area_bounds", return_value=(0, 0, 800, 600)),
+            mock.patch("aidas.ui.tutorial.centered_logical_geometry", wraps=centered_logical_geometry) as geometry,
+        ):
+            dialog = TutorialDialog(self.root)
+        self.addCleanup(dialog.close)
+        _, width, height = geometry.call_args.args
+        physical_width, physical_height = physical_window_size(dialog, width, height)
+        self.assertLessEqual(physical_width, round(800 * dialog.MAX_SCREEN_FRACTION) + 1)
+        self.assertLessEqual(physical_height, round(600 * dialog.MAX_SCREEN_FRACTION) + 1)
+        self.assertTrue(all(dialog.wm_resizable()))
+        self.assertIsNotNone(dialog._modal_activation_after_id)
+        for shortcut in ("<Escape>", "<Alt-Left>", "<Alt-Right>"):
+            self.assertTrue(dialog.bind(shortcut), shortcut)
+        self.assertIsInstance(dialog.content_scroll, DeferredScrollableFrame)
+        self.assertFalse(dialog.open_step_button.winfo_manager())
+        self.assertTrue(dialog.close_button.winfo_manager())
+
+        dialog._next_page()
+        self.assertIsInstance(dialog._flow_visualizer, _WorkflowPipeline)
+        footer = dialog.close_button.master
+        self.assertIs(dialog.open_step_button.master, footer)
+        self.assertEqual(set(footer.grid_slaves()), {dialog.close_button, dialog.open_step_button})
+        self.assertIs(footer.master, dialog.content_scroll.grid_info()["in"])
+        self.assertGreater(footer.grid_info()["row"], dialog.content_scroll.grid_info()["row"])
+        dialog.close_button.invoke()
+        self.assertFalse(dialog.winfo_exists())
 
     def make_guide(self, page_index=1, width=650):
         page = TUTORIAL_PAGES[page_index]
@@ -462,8 +489,10 @@ class WorkflowPipelineTests(unittest.TestCase):
         rows = tuple(guide.rows)
         dialog.show_page(0)
         overview = dialog._flow_visualizer
-        for index in range(1, 6):
-            dialog.show_page(index)
+        for index, page in enumerate(TUTORIAL_PAGES[1:], start=1):
+            dialog._navigation_buttons[index].invoke()
+            self.assertIs(dialog.current_page, page)
+            self.assertEqual(dialog.open_step_button.cget("text"), f"Open Step {page.step_index + 1}")
             self.assertIs(dialog._flow_visualizer, guide)
             self.assertEqual(tuple(guide.rows), rows)
             dialog.show_page(0)
@@ -498,11 +527,12 @@ class WorkflowPipelineTests(unittest.TestCase):
 
 
 class WorkflowOverviewMapTests(unittest.TestCase):
-    def test_overview_has_exactly_five_ordered_static_step_cards(self):
+    def test_overview_starts_with_pre_analysis_then_the_five_analysis_steps(self):
         self.assertEqual(
             [card[0] for card in _WorkflowOverviewMap.STEP_CARDS],
-            ["Load & Crop", "Segment", "Flatten", "MCP/AR", "Create Excel File"],
+            ["E2E pre-analysis", "Load and Crop .SDB", "Segment", "Flatten", "MCP/AR", "Create Excel File"],
         )
+        self.assertEqual(_WorkflowOverviewMap.STEP_CARDS[0][2:], ("pre_analysis", "pre_analysis_soft"))
         source = inspect.getsource(_WorkflowOverviewMap)
         self.assertNotIn("Pause animation", source)
         self.assertNotIn("_animation_after_id", source)
@@ -512,8 +542,8 @@ class WorkflowOverviewMapTests(unittest.TestCase):
         overview = _WorkflowOverviewMap.__new__(_WorkflowOverviewMap)
         overview._layout = None
         overview._available_width = None
-        overview._cards = [mock.Mock() for _index in range(5)]
-        overview._summary_labels = [mock.Mock() for _index in range(5)]
+        overview._cards = [mock.Mock() for _card in overview.STEP_CARDS]
+        overview._summary_labels = [mock.Mock() for _card in overview.STEP_CARDS]
         overview.card_host = mock.Mock()
 
         overview.set_available_width(600)
@@ -521,11 +551,11 @@ class WorkflowOverviewMapTests(unittest.TestCase):
         self.assertEqual(overview._layout, "grid")
         self.assertEqual(
             [card.grid.call_args.kwargs["row"] for card in overview._cards],
-            [0, 0, 1, 1, 2],
+            [0, 0, 1, 1, 2, 2],
         )
         self.assertEqual(
             [card.grid.call_args.kwargs["column"] for card in overview._cards],
-            [0, 1, 0, 1, 0],
+            [0, 1, 0, 1, 0, 1],
         )
 
         for card in overview._cards:
@@ -535,7 +565,7 @@ class WorkflowOverviewMapTests(unittest.TestCase):
         self.assertEqual(overview._layout, "vertical")
         self.assertEqual(
             [card.grid.call_args.kwargs["row"] for card in overview._cards],
-            [0, 1, 2, 3, 4],
+            [0, 1, 2, 3, 4, 5],
         )
         self.assertTrue(
             all(card.grid.call_args.kwargs["column"] == 0 for card in overview._cards)
@@ -594,7 +624,7 @@ class WorkflowOverviewMapTests(unittest.TestCase):
 
     def test_detailed_pages_have_no_duplicate_constant_process_list(self):
         source = inspect.getsource(TutorialDialog._render_page)
-        self.assertIn('"Five-step workflow"', source)
+        self.assertIn('"Workflow steps"', source)
         self.assertNotIn("Process at a glance", source)
         self.assertNotIn("How to use this step", source)
         self.assertNotIn("_render_process", inspect.getsource(TutorialDialog))
@@ -617,9 +647,31 @@ class TutorialApplicationWiringTests(unittest.TestCase):
             return int(value)
 
     def test_help_button_is_wired_to_tutorial_not_about(self):
-        source = inspect.getsource(AIDaSApp._new_modern_workflow_header)
-        self.assertIn("on_help_selected=self._show_tutorial", source)
-        self.assertNotIn("on_help_selected=self._show_about", source)
+        app = mock.Mock(spec=AIDaSApp)
+        with mock.patch("aidas.app.WorkflowHeader") as header:
+            AIDaSApp._new_modern_workflow_header(app)
+        header.call_args.kwargs["on_help_selected"]()
+        app._show_tutorial.assert_called_once_with()
+        app._show_about.assert_not_called()
+
+    def test_help_and_open_step_link_pre_analysis_to_the_first_tab(self):
+        app = AIDaSApp.__new__(AIDaSApp)
+        app.notebook = self._Notebook(selected=0)
+        app._tutorial_dialog = None
+        with mock.patch("aidas.app.TutorialDialog") as dialog_type:
+            app._show_tutorial()
+        options = dialog_type.call_args.kwargs
+        self.assertEqual(options["initial_page"], 1)
+        dialog = TutorialDialog.__new__(TutorialDialog)
+        dialog._page_index = options["initial_page"]
+        self.assertEqual(dialog.current_page.key, "step0")
+        dialog._on_step_selected = options["on_step_selected"]
+        dialog.close = mock.Mock()
+        app.notebook.selected = 3
+        with mock.patch("aidas.app.record_event"):
+            dialog._open_current_step()
+        dialog.close.assert_called_once_with()
+        self.assertEqual(app.notebook.set_calls, [0])
 
     def test_show_tutorial_starts_on_active_step_and_reuses_one_dialog(self):
         app = AIDaSApp.__new__(AIDaSApp)

@@ -23,6 +23,8 @@ import zipfile
 
 from PIL import Image, ImageColor, ImageDraw, ImageOps, ImageTk
 
+from aidas.steps.worker_dispatch import WorkerDispatchMixin
+from aidas.steps.step3_r_packages import package_check_expression, package_library, r_string
 from aidas.utils.io_utils import read_analyze
 from aidas.utils.batch_summary import format_batch_summary
 from aidas.utils.filesystem import (
@@ -61,7 +63,6 @@ from aidas.ui.components import AppButton, AppRunButton, playback_icon
 from aidas.ui.result_grid import ResultGridCanvas
 from aidas.ui.result_preview import show_result_preview
 from aidas.ui.theme import COLOR_PAIRS, COLORS, TYPOGRAPHY, resolve_color
-from aidas.utils.ui_layout import LAYOUT
 from aidas.utils.ui_utils import (
     HoverToolTip,
     notify_workflow_cancelled,
@@ -69,7 +70,6 @@ from aidas.utils.ui_utils import (
     NativeNumericSpinbox,
     SidebarStepFrame,
     action_button,
-    load_action_icon,
     load_ctk_image,
     resource_path,
 )
@@ -290,26 +290,8 @@ class RSetupWizard(ttk.Frame):
         self.current_step = max(0, self.current_step - 1)
         self._render_step()
 
-    def _default_package_library(self):
-        configured = getattr(self.step_frame, "r_package_library_path", None)
-        if configured:
-            configured_path = Path(configured)
-            local_app_data = os.environ.get("LOCALAPPDATA")
-            legacy_path = (
-                Path(local_app_data) / "AIDaS" / "R-packages"
-                if local_app_data
-                else None
-            )
-            try:
-                if legacy_path is None or configured_path.resolve() != legacy_path.resolve():
-                    return configured_path
-            except OSError:
-                return configured_path
-
-        documents = Path.home() / "Documents"
-        if documents.is_dir():
-            return documents / "AIDaS" / "R-packages"
-        return Path.home() / "AIDaS_R_packages"
+    def _default_package_library(self) -> Path:
+        return package_library(getattr(self.step_frame, "r_package_library_path", None))
 
     def _package_log_path(self):
         return app_log_dir() / "step3_r_package_setup.log"
@@ -326,9 +308,7 @@ class RSetupWizard(ttk.Frame):
             handle.write("STDOUT:\n" + (result.stdout or "").rstrip() + "\n")
             handle.write("STDERR:\n" + (result.stderr or "").rstrip() + "\n\n")
 
-    @staticmethod
-    def _r_string(value):
-        return "'" + str(value).replace("\\", "/").replace("'", "\\'") + "'"
+    _r_string = staticmethod(r_string)
 
     def _r_eval_command(self, expression):
         return self.step_frame._build_r_eval_command(self.rscript_path, expression)
@@ -386,13 +366,24 @@ class RSetupWizard(ttk.Frame):
         base = (Path(local_app_data) / "AIDaS") if local_app_data else (Path.home() / ".aidas")
         return base / "R" / self.step_frame.R_INSTALLER_NAME
 
-    def _package_check_expression(self, package_name):
-        lib = self._r_string(self.package_library_path.resolve())
-        return (
-            f".libPaths(c({lib}, .libPaths())); "
-            f"if (requireNamespace({self._r_string(package_name)}, quietly=TRUE)) "
-            "quit(status=0) else quit(status=1)"
+    def _package_check_expression(self, package_name: str) -> str:
+        return package_check_expression(self.package_library_path, package_name)
+
+    def _package_is_installed(self, package_name: str, env: dict[str, str]) -> bool:
+        """Probe a single dependency before or after a bundled installation."""
+        result = run_cancellable_process(
+            self._r_eval_command(self._package_check_expression(package_name)),
+            cancel_event=self._cancel_event,
+            timeout=120,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        return result.returncode == 0
 
     def _local_package_path(self, package_name):
         package_file = self.step_frame.R_LOCAL_PACKAGE_FILES.get(package_name)
@@ -436,20 +427,7 @@ class RSetupWizard(ttk.Frame):
             if statuses.get(package_name) == "installed":
                 self._log(f"Package {package_name} is already installed.")
                 continue
-            check_cmd = self._r_eval_command(self._package_check_expression(package_name))
-            check_result = run_cancellable_process(
-                check_cmd,
-                cancel_event=self._cancel_event,
-                timeout=120,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if check_result.returncode == 0:
+            if self._package_is_installed(package_name, env):
                 self._log(f"Package {package_name} is already installed.")
                 if package_name in statuses:
                     statuses[package_name] = "installed"
@@ -480,19 +458,8 @@ class RSetupWizard(ttk.Frame):
             )
             self._log_process_result(f"Install package {package_name}", cmd, result)
             self._raise_if_cancelled()
-            installed_check = run_cancellable_process(
-                self._r_eval_command(self._package_check_expression(package_name)),
-                cancel_event=self._cancel_event,
-                timeout=120,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            package_status = "installed" if result.returncode == 0 and installed_check.returncode == 0 else "failed"
+            verified = self._package_is_installed(package_name, env)
+            package_status = "installed" if result.returncode == 0 and verified else "failed"
             if package_name in statuses:
                 statuses[package_name] = package_status
             if package_status == "failed":
@@ -1181,6 +1148,7 @@ class RBatchSelectionTable(BatchSelectionMixin, ttk.Frame):
         self._hide_processed = False
         self._xscroll_visible = False
         self._xscroll_after_id = None
+        self._column_resize_after_id = None
         self._column_resize_active = False
         self._resize_start_widths = None
         self._manual_column_widths = None
@@ -1247,6 +1215,9 @@ class RBatchSelectionTable(BatchSelectionMixin, ttk.Frame):
         self.tree.bind("<ButtonRelease-1>", self._on_tree_button_release, add="+")
 
     def destroy(self):
+        if self._column_resize_after_id is not None:
+            self.after_cancel(self._column_resize_after_id)
+            self._column_resize_after_id = None
         if self._xscroll_after_id is not None:
             self.after_cancel(self._xscroll_after_id)
             self._xscroll_after_id = None
@@ -1357,8 +1328,10 @@ class RBatchSelectionTable(BatchSelectionMixin, ttk.Frame):
         if not was_resizing:
             self._schedule_xscroll_visibility_update()
             return
+        if self._column_resize_after_id is not None:
+            return
         try:
-            self.after_idle(self._finish_column_resize)
+            self._column_resize_after_id = self.after_idle(self._finish_column_resize)
         except tk.TclError:
             self._resize_start_widths = None
 
@@ -1372,6 +1345,7 @@ class RBatchSelectionTable(BatchSelectionMixin, ttk.Frame):
             return None
 
     def _finish_column_resize(self):
+        self._column_resize_after_id = None
         start_widths = self._resize_start_widths
         self._resize_start_widths = None
         current_widths = self._current_column_widths()
@@ -2413,8 +2387,9 @@ class Step3ResultZoomDialog(tk.Toplevel):
         self._source_image = None
 
 
-class Step3Frame(SidebarStepFrame):
+class Step3Frame(WorkerDispatchMixin, SidebarStepFrame):
     """Step 3 tab UI for R setup and batch OCT flattening."""
+    _ALLOW_POOL_WORKERS = True
     TUTORIAL_IMAGE_NAME = "step3_tutorial.png"
     PIXEL_WIDTH_UM = 3.89
     MIN_NEGATIVE_UM = 200.0
@@ -2604,23 +2579,7 @@ class Step3Frame(SidebarStepFrame):
         )
         self.load_r_results_button.pack(fill="x", pady=2)
 
-        # Keep the workflow handoff visible below the scrolling sidebar, as in
-        # Steps 1 and 2.
-        self.step_actions_footer = ttk.Frame(
-            self.sidebar_shell,
-            style="AIDaS.Sidebar.TFrame",
-        )
-        self.step_actions_footer.pack(
-            side="bottom",
-            fill="x",
-            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
-            pady=(0, LAYOUT.space_sm),
-            before=self.sidebar,
-        )
-        ttk.Separator(self.step_actions_footer, orient="horizontal").pack(
-            fill="x",
-            pady=(LAYOUT.space_xs, 6),
-        )
+        self.step_actions_footer = self.add_sidebar_footer()
         self.continue_to_step4_button_icon = load_ctk_image(
             self, "flat-color-icons--right.png", size=20
         )
@@ -2633,7 +2592,7 @@ class Step3Frame(SidebarStepFrame):
             image=self.continue_to_step4_button_icon,
             compound="left",
         )
-        self.continue_to_step4_button.pack(fill="x", padx=2)
+        self.pack_footer_action(self.continue_to_step4_button)
         HoverToolTip(
             self.continue_to_step4_button,
             "Open all loaded or newly processed flattened files in Step 4.",
@@ -3213,9 +3172,7 @@ class Step3Frame(SidebarStepFrame):
             return [str(r_executable), "--vanilla", "--slave", "-e", expression]
         raise RuntimeError("R package setup needs Rscript.exe or Rterm.exe.")
 
-    @staticmethod
-    def _r_string(value):
-        return "'" + str(value).replace("\\", "/").replace("'", "\\'") + "'"
+    _r_string = staticmethod(r_string)
 
     @classmethod
     def _normalize_r_output_mode(cls, output_mode):
@@ -3282,25 +3239,8 @@ class Step3Frame(SidebarStepFrame):
 
         return 1
 
-    def _default_r_package_library(self):
-        if self.r_package_library_path:
-            configured_path = Path(self.r_package_library_path)
-            local_app_data = os.environ.get("LOCALAPPDATA")
-            legacy_path = (
-                Path(local_app_data) / "AIDaS" / "R-packages"
-                if local_app_data
-                else None
-            )
-            try:
-                if legacy_path is None or configured_path.resolve() != legacy_path.resolve():
-                    return configured_path
-            except OSError:
-                return configured_path
-
-        documents = Path.home() / "Documents"
-        if documents.is_dir():
-            return documents / "AIDaS" / "R-packages"
-        return Path.home() / "AIDaS_R_packages"
+    def _default_r_package_library(self) -> Path:
+        return package_library(self.r_package_library_path)
 
     def _r_env(self, thread_limit=None):
         env = os.environ.copy()
@@ -3321,14 +3261,8 @@ class Step3Frame(SidebarStepFrame):
                 env[name] = thread_limit
         return env
 
-    def _r_package_check_expression(self, package_name):
-        library_path = self._default_r_package_library()
-        lib = self._r_string(library_path.resolve())
-        return (
-            f".libPaths(c({lib}, .libPaths())); "
-            f"if (requireNamespace({self._r_string(package_name)}, quietly=TRUE)) "
-            "quit(status=0) else quit(status=1)"
-        )
+    def _r_package_check_expression(self, package_name: str) -> str:
+        return package_check_expression(self._default_r_package_library(), package_name)
 
     def _r_packages_ready(self, rscript):
         library_path = self._default_r_package_library()
@@ -4567,76 +4501,6 @@ class Step3Frame(SidebarStepFrame):
                 self.r_batch_run_panel.log(str(exc))
                 self.r_batch_run_panel.finish()
             messagebox.showerror("Batch Step 3", f"Could not start the R batch worker:\n{exc}")
-
-
-    def _start_worker_dispatch(self, worker, on_missing):
-        self._stop_worker_dispatch()
-        self._worker_ui_events = queue.Queue()
-        self._worker_ui_completion = WorkerCompletionGuard(worker)
-        self._worker_ui_missing = on_missing
-        self._worker_ui_completed = False
-        self._worker_ui_dispatch = (worker, self._worker_ui_events)
-        self._worker_ui_poll_after_id = self.after(50, self._poll_worker_dispatch)
-
-    def _post_worker_ui(self, callback, *, terminal=False):
-        if self.__dict__.get("_closing", False):
-            return
-        # Direct calls from the owning thread remain useful for synchronous
-        # handlers. Background workers only publish plain Python queue entries.
-        if threading.current_thread() is threading.main_thread():
-            callback()
-            return
-        dispatch = self.__dict__.get("_worker_ui_dispatch")
-        current_thread = threading.current_thread()
-        if dispatch is not None and (
-            dispatch[0] is current_thread
-            or getattr(current_thread, "_aidas_worker_ui_dispatch", None) is dispatch
-        ):
-            dispatch[1].put((callback, terminal))
-
-    def _poll_worker_dispatch(self):
-        self._worker_ui_poll_after_id = None
-        if self.__dict__.get("_closing", False):
-            return
-        generation = self.__dict__.get("_worker_ui_generation", 0)
-        events = self.__dict__.get("_worker_ui_events")
-        if events is None:
-            return
-        empty = False
-        try:
-            for _ in range(200):
-                try:
-                    callback, terminal = events.get_nowait()
-                except queue.Empty:
-                    empty = True
-                    break
-                if terminal:
-                    if self._worker_ui_completed:
-                        continue
-                    self._worker_ui_completed = True
-                callback()
-                if generation != self._worker_ui_generation:
-                    return
-        finally:
-            if (not self.__dict__.get("_closing", False)
-                    and generation == self._worker_ui_generation):
-                if (empty and not self._worker_ui_completed
-                        and self._worker_ui_completion.missing_result()):
-                    self._worker_ui_completed = True
-                    self._worker_ui_missing()
-                if (generation == self._worker_ui_generation
-                        and (not self._worker_ui_completed or not events.empty())):
-                    self._worker_ui_poll_after_id = self.after(50, self._poll_worker_dispatch)
-
-    def _stop_worker_dispatch(self):
-        self._worker_ui_generation = self.__dict__.get("_worker_ui_generation", 0) + 1
-        pending = self.__dict__.get("_worker_ui_poll_after_id")
-        self._worker_ui_poll_after_id = None
-        if pending is not None:
-            self.after_cancel(pending)
-        # Detach in constant time: a live producer must not prolong closing.
-        self._worker_ui_dispatch = None
-        self._worker_ui_events = None
 
     def _batch_panel_update(self, folder, status=None, progress=None, log=None):
         panel = self.r_batch_run_panel

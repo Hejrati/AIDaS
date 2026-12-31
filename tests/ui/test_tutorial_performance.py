@@ -198,7 +198,7 @@ class TutorialScrollbarUpdateTests(unittest.TestCase):
         dialog._aidas_defer_canvas_updates = deferred
         scrollbar = mock.Mock()
         scrollbar.get.return_value = (0.0, 1.0)
-        dialog.content_scroll = SimpleNamespace(_scrollbar=scrollbar)
+        dialog.content_scroll = SimpleNamespace(scrollbar=scrollbar)
         return dialog, scrollbar
 
     def test_unchanged_native_fractions_do_not_redraw_the_scrollbar(self):
@@ -355,8 +355,8 @@ class TutorialTextAndControlReuseTests(unittest.TestCase):
         dialog.attributes("-alpha", 0)
         self.addCleanup(dialog.close)
         guide = dialog._flow_visualizer
-        canvas = dialog.content_scroll._parent_canvas
-        scrollbar = dialog.content_scroll._scrollbar
+        canvas = dialog.content_scroll.viewport
+        scrollbar = dialog.content_scroll.scrollbar
 
         def settle():
             # Apply the latest debounced width without waiting on a wall clock.

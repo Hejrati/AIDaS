@@ -30,6 +30,41 @@ class RPackageSetupTests(unittest.TestCase):
         self.wizard._log_process_result = mock.Mock()
         self.wizard._package_install_expression = mock.Mock(return_value="install_missing_package()")
 
+    def test_setup_and_processing_choose_the_same_library_without_creating_it(self):
+        home = self.wizard.package_library_path
+        app_data = home / "AppData"
+        legacy = app_data / "AIDaS" / "R-packages"
+        custom = home / "custom library"
+        documents = home / "Documents"
+        frame = Step3Frame.__new__(Step3Frame)
+        self.wizard.step_frame = frame
+        with mock.patch.object(Path, "home", return_value=home), mock.patch.dict(
+            "os.environ", {"LOCALAPPDATA": str(app_data)},
+        ):
+            for has_documents in (False, True):
+                if has_documents:
+                    documents.mkdir()
+                default = documents / "AIDaS" / "R-packages" if has_documents else home / "AIDaS_R_packages"
+                for saved, expected in ((None, default), (str(legacy), default), (str(custom), custom)):
+                    with self.subTest(documents=has_documents, saved=saved):
+                        frame.r_package_library_path = saved
+                        self.assertEqual(self.wizard._default_package_library(), expected)
+                        self.assertEqual(frame._default_r_package_library(), expected)
+                        self.assertFalse(expected.exists())
+
+    def test_setup_and_processing_quote_the_same_package_path_for_r(self):
+        folder = self.wizard.package_library_path / "User's R library"
+        frame = Step3Frame.__new__(Step3Frame)
+        frame.r_package_library_path = str(folder)
+        self.wizard.package_library_path = folder
+        escaped = folder.resolve().as_posix().replace("'", "\\'")
+        expected = (
+            f".libPaths(c('{escaped}', .libPaths())); "
+            "if (requireNamespace('R.matlab', quietly=TRUE)) quit(status=0) else quit(status=1)"
+        )
+        self.assertEqual(self.wizard._package_check_expression("R.matlab"), expected)
+        self.assertEqual(frame._r_package_check_expression("R.matlab"), expected)
+
     def test_install_does_not_recheck_packages_confirmed_by_the_batch(self):
         with mock.patch("aidas.steps.step3_flatten.subprocess.run") as run, \
                 mock.patch("aidas.steps.step3_flatten.run_cancellable_process") as check:
@@ -53,6 +88,10 @@ class RPackageSetupTests(unittest.TestCase):
         for call in check.call_args_list:
             self.assertIn("requireNamespace('RNiftyReg'", call.args[0][-1])
             self.assertIs(call.kwargs["cancel_event"], self.wizard._cancel_event)
+            self.assertEqual(call.kwargs["timeout"], 120)
+            self.assertEqual(call.kwargs["env"]["R_LIBS_USER"], str(self.wizard.package_library_path.resolve()))
+            self.assertEqual(call.kwargs["env"]["R_INSTALL_STAGED"], "false")
+        self.assertEqual(check.call_args_list[0], check.call_args_list[1])
         self.assertEqual(run.call_args.args[0][-1], "install_missing_package()")
 
     def test_package_repaired_by_its_dependencies_is_not_reinstalled(self):

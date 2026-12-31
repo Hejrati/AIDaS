@@ -200,18 +200,19 @@ class Step4CompletionTests(unittest.TestCase):
 
     def test_build_stack_action_uses_a_reserved_sidebar_footer(self):
         source = inspect.getsource(Step4Frame._build_ui)
-        footer_start = source.index("self.sidebar_footer = ctk.CTkFrame")
+        footer_start = source.index("self.sidebar_footer = self.add_sidebar_footer()")
         button_start = source.index("self.build_stacks_button = AppButton")
         button_end = source.index("self.build_stacks_button.pack", button_start)
 
-        self.assertIn("before=self.sidebar", source[footer_start:button_start])
+        self.assertLess(footer_start, button_start)
+        self.assertIn("before=self.sidebar", inspect.getsource(Step4Frame.add_sidebar_footer))
         self.assertIn("self.sidebar_footer", source[button_start:button_end])
         self.assertNotIn("roi_box", source[button_start:button_end])
 
     def test_step4_footer_actions_share_the_standard_rounded_button(self):
         source = inspect.getsource(Step4Frame._build_ui)
         footer_start = source.index("self.auto_detect_button = AppButton")
-        footer_end = source.index("self.continue_to_step5_button.pack", footer_start)
+        footer_end = source.index("self.pack_footer_action(self.continue_to_step5_button)", footer_start)
         footer_source = source[footer_start:footer_end]
 
         self.assertEqual(footer_source.count("= AppButton("), 3)

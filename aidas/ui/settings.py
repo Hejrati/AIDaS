@@ -202,69 +202,42 @@ class SettingsDialog(SettingsLayoutMixin, ctk.CTkToplevel):
     def _mark_dirty(self, *_args) -> None:
         self.apply_status_var.set("Unsaved changes")
 
-    def _build_bright_pixel_setting(self, parent, *, modern, row=0):
-        options = dict(
-            text="Confirm bright-pixel correction (Step 1)",
-            variable=self.bright_pixel_confirmation_var,
-            command=self._mark_dirty,
-        )
+    def _build_setting_switch(self, parent, *, modern, row, text, variable, help_text):
+        options = dict(text=text, variable=variable, command=self._mark_dirty)
         if modern:
-            self.bright_pixel_confirmation_switch = ctk.CTkSwitch(
+            switch = ctk.CTkSwitch(
                 parent, **options, progress_color=COLOR_PAIRS["primary"],
                 bg_color=COLOR_PAIRS["surface"],
                 text_color=COLOR_PAIRS["text"],
                 font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size),
             )
             help_label = ctk.CTkLabel(
-                parent, text="When disabled, the saved Fix or Ignore choice is applied automatically.",
-                bg_color=COLOR_PAIRS["surface"],
+                parent, text=help_text, bg_color=COLOR_PAIRS["surface"],
                 text_color=COLOR_PAIRS["muted_text"], anchor="w", wraplength=580,
             )
         else:
-            self.bright_pixel_confirmation_switch = ttk.Checkbutton(parent, **options)
-            help_label = ttk.Label(
-                parent, text="When disabled, the saved Fix or Ignore choice is applied automatically.",
-                style="AIDaS.Muted.TLabel", wraplength=580,
-            )
-        self.bright_pixel_confirmation_switch.grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=0, pady=(4, 2),
-        )
-        help_label.grid(
-            row=row + 1, column=0, columnspan=2, sticky="w", padx=0, pady=(0, 12),
-        )
-
-    def _build_manual_segmentation_setting(self, parent, *, modern: bool, row=0) -> None:
-        options = dict(
-            text="Enable manual segmentation (Step 2)",
-            variable=self.manual_segmentation_var,
-            command=self._mark_dirty,
-        )
-        help_text = (
-            "Enables ImageJ-style boundary editing. "
-            "Fovea placement remains available."
-        )
-        if modern:
-            self.manual_segmentation_switch = ctk.CTkSwitch(
-                parent, **options, progress_color=COLOR_PAIRS["primary"],
-                bg_color=COLOR_PAIRS["surface"],
-                text_color=COLOR_PAIRS["text"],
-                font=ctk.CTkFont(family=TYPOGRAPHY.family, size=TYPOGRAPHY.body_size),
-            )
-            help_label = ctk.CTkLabel(
-                parent, text=help_text, text_color=COLOR_PAIRS["muted_text"],
-                bg_color=COLOR_PAIRS["surface"],
-                anchor="w", wraplength=580,
-            )
-        else:
-            self.manual_segmentation_switch = ttk.Checkbutton(parent, **options)
+            switch = ttk.Checkbutton(parent, **options)
             help_label = ttk.Label(
                 parent, text=help_text, style="AIDaS.Muted.TLabel", wraplength=580,
             )
-        self.manual_segmentation_switch.grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=0, pady=(4, 2),
+        switch.grid(row=row, column=0, columnspan=2, sticky="w", padx=0, pady=(4, 2))
+        help_label.grid(row=row + 1, column=0, columnspan=2, sticky="w", padx=0, pady=(0, 12))
+        return switch
+
+    def _build_bright_pixel_setting(self, parent, *, modern, row=0):
+        self.bright_pixel_confirmation_switch = self._build_setting_switch(
+            parent, modern=modern, row=row,
+            text="Confirm bright-pixel correction (Step 1)",
+            variable=self.bright_pixel_confirmation_var,
+            help_text="When disabled, the saved Fix or Ignore choice is applied automatically.",
         )
-        help_label.grid(
-            row=row + 1, column=0, columnspan=2, sticky="w", padx=0, pady=(0, 12),
+
+    def _build_manual_segmentation_setting(self, parent, *, modern: bool, row=0) -> None:
+        self.manual_segmentation_switch = self._build_setting_switch(
+            parent, modern=modern, row=row,
+            text="Enable manual segmentation (Step 2)",
+            variable=self.manual_segmentation_var,
+            help_text="Enables ImageJ-style boundary editing. Fovea placement remains available.",
         )
 
     def _apply_manual_segmentation_setting(self) -> None:

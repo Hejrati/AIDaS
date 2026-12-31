@@ -87,6 +87,8 @@ MODERN_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "sidebar": ("#F8FAFC", "#111923"),
         "border": ("#D7E0E9", "#293847"),
         "border_strong": ("#B8C5D1", "#3B4C5C"),
+        "header_settings_border": ("#8593A1", "#BBC6D0"),
+        "header_feedback_border": ("#FF7A5C", "#FF7A5C"),
         "tab_border": ("#D7E0E9", "#293847"),
         "tab_inactive": ("#E5EDF5", "#202D39"),
         "tab_inactive_hover": ("#D7E7F2", "#17384D"),
@@ -103,6 +105,8 @@ MODERN_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "primary": ("#0B67A3", "#3294D1"),
         "primary_hover": ("#085584", "#55A9DD"),
         "primary_soft": ("#DDEFFA", "#17384D"),
+        "pre_analysis": ("#6940BD", "#C1A6FF"),
+        "pre_analysis_soft": ("#EDE5FF", "#372E53"),
         "version_badge_text": ("#0B67A3", "#65B8EC"),
         "on_primary": ("#FFFFFF", "#07131C"),
         "success": ("#157A43", "#4FD18B"),
@@ -152,6 +156,8 @@ CLASSIC_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "sidebar": ("#FFFFFF", "#FFFFFF"),
         "border": ("#C9D2DC", "#C9D2DC"),
         "border_strong": ("#A7ADB3", "#A7ADB3"),
+        "header_settings_border": ("#8593A1", "#8593A1"),
+        "header_feedback_border": ("#FF7A5C", "#FF7A5C"),
         "tab_border": ("#C9D2DC", "#C9D2DC"),
         "tab_inactive": ("#F0F0F0", "#F0F0F0"),
         "tab_inactive_hover": ("#E5F1F9", "#E5F1F9"),
@@ -168,6 +174,8 @@ CLASSIC_COLOR_PAIRS: Mapping[str, ColorPair] = MappingProxyType(
         "primary": ("#0B5F9E", "#0B5F9E"),
         "primary_hover": ("#084B7D", "#084B7D"),
         "primary_soft": ("#E5F1F9", "#E5F1F9"),
+        "pre_analysis": ("#6940BD", "#6940BD"),
+        "pre_analysis_soft": ("#EDE5FF", "#EDE5FF"),
         "version_badge_text": ("#0B5F9E", "#0B5F9E"),
         "on_primary": ("#FFFFFF", "#FFFFFF"),
         "success": ("#1F6B35", "#1F6B35"),
@@ -331,7 +339,10 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
 
     mode = normalize_appearance_mode(appearance_mode) if appearance_mode else ctk.get_appearance_mode()
     classic = get_interface_mode() == "Classic"
-    color = lambda name: resolve_color(COLOR_PAIRS[name], mode)
+
+    def color(name):
+        return resolve_color(COLOR_PAIRS[name], mode)
+
     available = style.theme_names()
     if classic:
         preferred_theme = next(
@@ -365,30 +376,18 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         background=[("disabled", color("surface"))],
         foreground=[("disabled", color("disabled_text"))],
     )
-    style.configure("TCheckbutton", background=color("surface"), foreground=color("text"), padding=(2, 3))
-    style.configure("TRadiobutton", background=color("surface"), foreground=color("text"), padding=(2, 3))
-    for widget_style in ("TCheckbutton", "TRadiobutton"):
+    for widget_style, surface in (
+        ("TCheckbutton", "surface"),
+        ("TRadiobutton", "surface"),
+        ("AIDaS.ContentHeader.TRadiobutton", "surface_subtle"),
+    ):
+        style.configure(widget_style, background=color(surface), foreground=color("text"), padding=(2, 3))
         style.map(
             widget_style,
-            background=[("active", color("surface"))],
+            background=[("active", color(surface))],
             foreground=[("disabled", color("disabled_text")), ("!disabled", color("text"))],
             indicatorcolor=[("selected", color("primary")), ("!selected", color("surface_elevated"))],
         )
-
-    # Radio controls placed in a subtle toolbar should visually inherit that
-    # surface instead of drawing a white rectangle around their text.
-    style.configure(
-        "AIDaS.ContentHeader.TRadiobutton",
-        background=color("surface_subtle"),
-        foreground=color("text"),
-        padding=(2, 3),
-    )
-    style.map(
-        "AIDaS.ContentHeader.TRadiobutton",
-        background=[("active", color("surface_subtle"))],
-        foreground=[("disabled", color("disabled_text")), ("!disabled", color("text"))],
-        indicatorcolor=[("selected", color("primary")), ("!selected", color("surface_elevated"))],
-    )
 
     style.configure(
         "TLabelframe",
@@ -404,33 +403,14 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         font=strong_font,
         padding=(3, 1),
     )
-    style.configure(
-        "TButton",
-        background=color("button"),
-        foreground=color("text"),
-        bordercolor=color("border_strong"),
-        focusthickness=1,
-        focuscolor=color("primary"),
-        padding=(9, 5) if classic else (11, 7),
-        relief="raised" if classic else "flat",
-    )
-    style.map(
-        "TButton",
-        background=[
-            ("disabled", color("surface_subtle")),
-            ("pressed", color("button_hover")),
-            ("active", color("button_hover")),
-        ],
-        foreground=[("disabled", color("disabled_text")), ("!disabled", color("text"))],
-        bordercolor=[("focus", color("primary")), ("!focus", color("border_strong"))],
-    )
     # Icon actions retain the standard 34 px control height. Text-and-icon
     # buttons need less vertical padding than text-only ttk buttons because
     # their 20 px glyph determines the content height. Icon-only controls use
     # equal padding on every side so their glyph stays centered in a square.
-    for style_name, padding in (
-        ("AIDaS.Action.TButton", (11, 4)),
-        ("AIDaS.Icon.TButton", (4, 4)),
+    for style_name, padding, relief in (
+        ("TButton", (9, 5) if classic else (11, 7), "raised" if classic else "flat"),
+        ("AIDaS.Action.TButton", (11, 4), "flat"),
+        ("AIDaS.Icon.TButton", (4, 4), "flat"),
     ):
         style.configure(
             style_name,
@@ -440,7 +420,7 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
             focusthickness=1,
             focuscolor=color("primary"),
             padding=padding,
-            relief="flat",
+            relief=relief,
         )
         style.map(
             style_name,
@@ -517,11 +497,19 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         foreground=[("selected", color("on_primary"))],
     )
     style.configure("E2ESeries.Treeview", rowheight=22)
-    style.layout("Step4ROI.Treeview.Item", [
-        ("Treeitem.padding", {"sticky": "nswe", "children": [
-            ("Treeitem.image", {"sticky": ""}),
-        ]}),
-    ])
+    for table in ("Step4ROI", "SdbImage"):
+        style.layout(f"{table}.Treeview.Item", [
+            ("Treeitem.padding", {"sticky": "nswe", "children": [
+                ("Treeitem.image", {"sticky": ""}),
+            ]}),
+        ])
+    style.configure("SdbImage.Treeview", rowheight=round(21 * style.master.winfo_fpixels("1i") / 96))
+    for status in ("success", "warning", "danger"):
+        style.map(
+            f"{status}.SdbImage.Treeview",
+            background=[("selected", color(status))],
+            foreground=[("selected", color("surface"))],
+        )
     style.map(
         "Review.Step4ROI.Treeview",
         background=[("selected", color("warning"))],
@@ -558,25 +546,21 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
 
     notebook_margins = (8, 8, 8, 0) if classic else (0, 0, 0, 0)
     tab_padding = (14, 8) if classic else (12, 7)
-    style.configure(
-        "TNotebook",
-        background=color("application"),
-        borderwidth=0,
-        tabmargins=notebook_margins,
-    )
-    style.configure(
-        "TNotebook.Tab",
-        background=color("surface_subtle"),
-        foreground=color("muted_text"),
-        font=strong_font,
-        padding=tab_padding,
-        borderwidth=0,
-    )
-    style.map(
-        "TNotebook.Tab",
-        background=[("selected", color("surface")), ("active", color("primary_soft"))],
-        foreground=[("selected", color("primary")), ("active", color("text"))],
-    )
+    for notebook in ("TNotebook", "AIDaS.TNotebook"):
+        style.configure(notebook, background=color("application"), borderwidth=0, tabmargins=notebook_margins)
+        style.configure(
+            f"{notebook}.Tab",
+            background=color("surface_subtle"),
+            foreground=color("muted_text"),
+            font=strong_font,
+            padding=tab_padding,
+            borderwidth=0,
+        )
+        style.map(
+            f"{notebook}.Tab",
+            background=[("selected", color("surface")), ("active", color("primary_soft"))],
+            foreground=[("selected", color("primary")), ("active", color("text"))],
+        )
 
     style.configure("AIDaS.App.TFrame", background=color("application"))
     style.configure("AIDaS.Workspace.TFrame", background=color("application"))
@@ -605,27 +589,7 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
         "AIDaS.Status.TLabel",
         background=[("disabled", color("surface_subtle"))],
     )
-    style.configure(
-        "AIDaS.TNotebook",
-        background=color("application"),
-        borderwidth=0,
-        tabmargins=notebook_margins,
-    )
-    style.configure(
-        "AIDaS.TNotebook.Tab",
-        background=color("surface_subtle"),
-        foreground=color("muted_text"),
-        font=strong_font,
-        padding=tab_padding,
-        borderwidth=0,
-    )
-    style.map(
-        "AIDaS.TNotebook.Tab",
-        background=[("selected", color("surface")), ("active", color("primary_soft"))],
-        foreground=[("selected", color("primary")), ("active", color("text"))],
-    )
-    # Modern supplies its own workflow header, while Classic restores the
-    # visible four-tab navigation used by AIDaS v2.
+    # Modern supplies its own workflow header. Classic uses native tabs.
     try:
         style.layout(
             "AIDaS.TNotebook.Tab",
@@ -649,7 +613,10 @@ def configure_ttk_styles(style: ttk.Style, appearance_mode: str | None = None) -
             foreground=[("disabled", color("disabled_text")), ("!disabled", color("on_primary"))],
         )
 
+    # Native Classic label borders otherwise crowd the four Step 1 legend entries.
+    style.layout("AIDaS.SdbLegend.TLabel", [("Label.label", {"sticky": "nswe"})])
     semantic_styles = {
+        "AIDaS.SdbLegend.TLabel": "muted_text",
         "AIDaS.Muted.TLabel": "muted_text",
         "AIDaS.Link.TLabel": "link",
         "AIDaS.Success.TLabel": "success",

@@ -65,6 +65,7 @@ from aidas.services.step4_results import (
     write_step4_measurement_workbook,
 )
 from aidas.ui.batch_selection import BatchSelectionMixin, make_table_checkbox_images
+from aidas.ui.bindings import unbind_callback
 from aidas.ui.components import AppButton, AppRunButton
 from aidas.ui.images import close_icon
 from aidas.ui.tabs import ClosableTabView
@@ -116,6 +117,15 @@ AUTO_MIN_BOUNDARY_SPAN = 8
 AUTO_END_RETRY_SAMPLES = 6
 AUTO_END_RETRY_MIN_CONFIDENCE = 0.90
 AUTO_MANUAL_ONLY_ROI_INDEX = 20
+
+
+def _load_roi_plot_tools() -> tuple[type, type, type]:
+    """Use the same lazy imports for background preparation and Tk plotting."""
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+
+    return FigureCanvasTkAgg, Figure, Rectangle
 
 
 def _plot_palette() -> dict[str, str]:
@@ -423,8 +433,13 @@ def max_stack_projection_image(image: np.ndarray, rois: list[ISezROI]) -> np.nda
     """Create ``MAX_Stack`` from the original image plus MATLAB ROI JPGs."""
 
     original = to_uint8_display(image)
-    roi_arrays = [_jpeg_roundtrip_uint8(roi_overlay_image(image, roi)) for roi in rois]
-    return np.maximum.reduce([original, *roi_arrays])
+    projection = original.copy()
+    for roi in rois:
+        # Every JPEG must start from the same unmarked pixels. Reduce each
+        # overlay immediately so memory use stays independent of ROI count.
+        overlay = roi_overlay_image(original, roi)
+        np.maximum(projection, _jpeg_roundtrip_uint8(overlay), out=projection)
+    return projection
 
 
 
@@ -2038,8 +2053,7 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
 
         chart_frame = ttk.Frame(self, style="ProfileZoom.TFrame")
         chart_frame.pack(fill="both", expand=True, padx=10)
-        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-        from matplotlib.figure import Figure
+        FigureCanvasTkAgg, Figure, _ = _load_roi_plot_tools()
 
         self.figure = Figure(figsize=(8.8, 5.0), dpi=100)
         self.ax = self.figure.add_subplot(111)
@@ -2061,10 +2075,19 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
     def _bind_profile_navigation_keys(self) -> None:
         """Handle editor shortcuts before canvas or child-control key bindings."""
         self._profile_navigation_key_tag = f"AIDaSProfileNavigation{self._w}"
-        for sequence in ("<Left>", "<Right>"):
-            self.bind_class(self._profile_navigation_key_tag, sequence, self._on_profile_navigation_key)
-        for sequence in ("<Return>", "<space>"):
-            self.bind_class(self._profile_navigation_key_tag, sequence, self._on_plot_include_key)
+        # Tk registers class callbacks on the root. Keep their IDs so closing
+        # the editor releases the Python commands as well as the binding scripts.
+        root = self._root()
+        self._profile_navigation_bindings = {}
+        for sequence, callback in (
+            ("<Left>", self._on_profile_navigation_key),
+            ("<Right>", self._on_profile_navigation_key),
+            ("<Return>", self._on_plot_include_key),
+            ("<space>", self._on_plot_include_key),
+        ):
+            self._profile_navigation_bindings[sequence] = root.bind_class(
+                self._profile_navigation_key_tag, sequence, callback, add="+",
+            )
 
         def visit(widget):
             if widget is not self and isinstance(widget, tk.Toplevel):
@@ -2100,9 +2123,11 @@ class Step4ProfileZoomDialog(ctk.CTkToplevel):
         self._release_navigation_feedback()
         tag = self.__dict__.pop("_profile_navigation_key_tag", None)
         if tag is not None:
-            for sequence in ("<Left>", "<Right>", "<Return>", "<space>"):
+            root = self._root()
+            bindings = self.__dict__.pop("_profile_navigation_bindings", {})
+            for sequence, command in bindings.items():
                 try:
-                    self.unbind_class(tag, sequence)
+                    unbind_callback(root, sequence, command, bindtag=tag)
                 except tk.TclError:
                     pass
         super().destroy()
@@ -3228,21 +3253,7 @@ class Step4Frame(SidebarStepFrame):
             sticky="ew",
             padx=(LAYOUT.space_xs // 2, 0),
         )
-        # Keep the final action outside the scrolling cards.  Reserving a
-        # footer in the sidebar shell prevents the button's lower edge from
-        # being clipped at compact window heights or elevated display scales.
-        self.sidebar_footer = ctk.CTkFrame(
-            self.sidebar_shell,
-            fg_color="transparent",
-            corner_radius=0,
-        )
-        self.sidebar_footer.pack(
-            side="bottom",
-            fill="x",
-            padx=(LAYOUT.space_sm, LAYOUT.space_xs),
-            pady=(0, LAYOUT.space_sm),
-            before=self.sidebar,
-        )
+        self.sidebar_footer = self.add_sidebar_footer()
         self.auto_detect_button_icon = load_ctk_image(
             self,
             "flat-color-icons--process.png",
@@ -3283,9 +3294,6 @@ class Step4Frame(SidebarStepFrame):
             "the counter shows tabs ready to build, excluding completed stacks.",
         )
         self.build_stacks_button.pack(fill="x")
-        ttk.Separator(self.sidebar_footer, orient="horizontal").pack(
-            fill="x", pady=(LAYOUT.space_xs, 6),
-        )
         self.continue_to_step5_button_icon = load_ctk_image(
             self,
             "flat-color-icons--right.png",
@@ -3300,7 +3308,7 @@ class Step4Frame(SidebarStepFrame):
             image=self.continue_to_step5_button_icon,
             compound="left",
         )
-        self.continue_to_step5_button.pack(fill="x", padx=2)
+        self.pack_footer_action(self.continue_to_step5_button)
         # stats_section = self.add_sidebar_section("Stats", padding=3, pady=(0, 5))
         # stats = stats_section.body
         # ttk.Label(stats, textvariable=self.stats_var, wraplength=self.SIDEBAR_TEXT_WRAP, justify="left").pack(fill="x")
@@ -4588,9 +4596,7 @@ class Step4Frame(SidebarStepFrame):
             try:
                 if cancelled.is_set():
                     return
-                from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-                from matplotlib.figure import Figure
-                from matplotlib.patches import Rectangle
+                _load_roi_plot_tools()
             except Exception as exc:
                 first_result = ("error", exc.with_traceback(None))
             if cancelled.is_set():
@@ -5525,8 +5531,7 @@ class Step4Frame(SidebarStepFrame):
         if self.canvas is not None and self.figure is not None:
             return
 
-        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-        from matplotlib.figure import Figure
+        FigureCanvasTkAgg, Figure, _ = _load_roi_plot_tools()
 
         palette = _plot_palette()
         self.figure = Figure(figsize=(8.5, 5.2), dpi=100, facecolor=palette["figure"])
@@ -6937,9 +6942,7 @@ class Step4Frame(SidebarStepFrame):
 
         def load_plot_tools():
             try:
-                from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-                from matplotlib.figure import Figure
-                from matplotlib.patches import Rectangle
+                _load_roi_plot_tools()
             except Exception:
                 # The loading worker checks imports again and reports failures.
                 pass

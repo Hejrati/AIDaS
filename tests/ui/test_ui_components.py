@@ -13,6 +13,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from aidas.app import AboutDialog, SettingsDialog
+from aidas.ui.feedback import _FeedbackWindow
 from aidas.ui.result_preview import show_result_preview
 from aidas.steps.step1_resize_raw import Step1Frame
 from aidas.steps.step2_annotate import Step2BatchSegmentationSelectionPanel, Step2Frame
@@ -32,6 +33,7 @@ from aidas.ui.components import (
     WorkflowNavigation,
     WorkflowProgressStrip,
 )
+from aidas.ui.images import OwnedCTkImage
 from aidas.ui.theme import (
     COLOR_PAIRS,
     CONTROLS,
@@ -41,10 +43,12 @@ from aidas.ui.theme import (
     resolve_color,
     set_interface_mode,
 )
+from aidas.ui.windowing import synchronize_window_chrome
 from aidas.utils.batch_ui import BatchTable
 from aidas.utils.ui_utils import (
     ACTION_ICON_FILES,
     ACTION_ICON_SIZE,
+    HoverToolTip,
     SidebarStepFrame,
     action_button,
     apply_app_icon_to,
@@ -64,11 +68,23 @@ class _StyleTarget:
 
 
 class AppSplitButtonTests(unittest.TestCase):
-    def test_dropdown_uses_a_dpi_aware_icon(self):
-        source = inspect.getsource(AppSplitButton.__init__)
-        self.assertIn("chevron = OwnedCTkImage(", source)
-        self.assertIn("image=chevron", source)
-        self.assertNotIn("Segoe UI Symbol", source)
+    def test_action_and_dropdown_keep_independent_commands(self):
+        try:
+            root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        action = mock.Mock()
+        options = mock.Mock()
+        split = AppSplitButton(root, text="Crop", command=action, options_command=options)
+
+        split.action_button.invoke()
+        action.assert_called_once_with()
+        options.assert_not_called()
+        split.options_button.invoke()
+        action.assert_called_once_with()
+        options.assert_called_once_with()
 
     def test_dropdown_keeps_balanced_padding_when_scaled_resized_and_disabled(self):
         try:
@@ -84,8 +100,14 @@ class AppSplitButtonTests(unittest.TestCase):
                 options_command=lambda: None, variant="success",
             )
             split.pack(padx=20, pady=20)
+            self.assertEqual(split.cget("fg_color"), "transparent")
+            self.assertEqual(split.divider.winfo_manager(), "place")
+            self.assertEqual(split.options_button.cget("text"), "")
+            chevron = split.options_button.cget("image")
+            self.assertIsInstance(chevron, OwnedCTkImage)
+            self.assertEqual(chevron.cget("size"), (split.CHEVRON_SIZE,) * 2)
             for mode in ("light_image", "dark_image"):
-                image = split.options_button.cget("image").cget(mode)
+                image = chevron.cget(mode)
                 left, top, right, bottom = image.getbbox()
                 self.assertEqual(left + right, image.width)
                 self.assertEqual(top + bottom, image.height)
@@ -100,8 +122,15 @@ class AppSplitButtonTests(unittest.TestCase):
                             split.action_button.configure(state=state)
                             root.update()
                             fill_token = "success_button" if state == "normal" else "surface_subtle"
+                            fill = COLOR_PAIRS[fill_token]
+                            exterior = COLOR_PAIRS["surface"]
                             for segment in (split.action_button, button):
-                                self.assertEqual(segment.cget("fg_color"), COLOR_PAIRS[fill_token])
+                                self.assertEqual(segment.cget("fg_color"), fill)
+                                self.assertEqual(segment.cget("corner_radius"), SHAPES.corner_radius_md)
+                            self.assertEqual(split.action_button.cget("background_corner_colors"),
+                                             (exterior, fill, fill, exterior))
+                            self.assertEqual(button.cget("background_corner_colors"),
+                                             (fill, exterior, exterior, fill))
                             label = button._image_label
                             icon_size = round(button._apply_widget_scaling(split.CHEVRON_SIZE))
                             self.assertEqual(
@@ -133,18 +162,6 @@ class AppSplitButtonTests(unittest.TestCase):
         self.assertEqual(AppSplitButton.SEGMENT_WIDTH, CONTROLS.height_lg)
         self.assertGreater(AppSplitButton.SEGMENT_WIDTH, CONTROLS.height_sm)
 
-    def test_action_and_dropdown_keep_independent_commands(self):
-        source = inspect.getsource(AppSplitButton.__init__)
-        self.assertIn("command=command", source)
-        self.assertIn("command=options_command", source)
-
-    def test_segments_form_one_rounded_shape_with_a_square_join(self):
-        source = inspect.getsource(AppSplitButton.__init__)
-        self.assertEqual(source.count("background_corner_colors="), 2)
-        self.assertIn('fg_color="transparent"', source)
-        self.assertIn("self.divider.place(", source)
-        self.assertNotIn("inner_radius", source)
-
     def test_step1_uses_shared_split_button_component(self):
         source = inspect.getsource(Step1Frame._build_controls)
         split_start = source.index("self.crop_split_frame = AppSplitButton(")
@@ -154,7 +171,103 @@ class AppSplitButtonTests(unittest.TestCase):
         self.assertIn("self.crop_split_frame.options_button", source)
 
 
+class PendingCallbackTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+
+    def assert_no_callbacks_after_destroy(self, widget):
+        commands = set(widget._tclCommands or ())
+        widget.destroy()
+        tkapp = self.root.tk
+        for job in tkapp.call("after", "info"):
+            script = tkapp.call("after", "info", job)[0]
+            if isinstance(script, str):
+                self.assertNotIn(script, commands)
+
+    def _schedule_native_timer(self):
+        # Executing a list once lets Tcl cache its first word as a command
+        # object. Tkinter can then return an unhashable Tcl_Obj for that word.
+        timer = self.root.tk.eval("""
+            set cmd [list set ::timer_probe 1]
+            {*}$cmd
+            after 60000 $cmd
+        """)
+        self.addCleanup(self.root.tk.call, "after", "cancel", timer)
+        return timer
+
+    def test_hiding_tooltip_only_cancels_its_own_callbacks(self):
+        tip = HoverToolTip(tk.Label(self.root), "Help")
+        popup = tip.tipwindow = tk.Toplevel(self.root)
+        popup.withdraw()
+        ctk.CTkLabel(popup, text="Help")
+        owned = popup.after(60000, lambda: None)
+        other = self.root.after(60000, lambda: None)
+        native = self._schedule_native_timer()
+
+        tip._hide()
+
+        self.assertFalse(popup.winfo_exists())
+        pending = self.root.tk.call("after", "info")
+        self.assertNotIn(owned, pending)
+        self.assertIn(other, pending)
+        self.assertIn(native, pending)
+
+    def test_feedback_child_cleanup_leaves_native_timer_alone(self):
+        dialog = _FeedbackWindow(self.root)
+        dialog.withdraw()
+        child = tk.Label(dialog)
+        owned = child.after_idle(lambda: None)
+        native = self._schedule_native_timer()
+
+        dialog.destroy()
+
+        pending = self.root.tk.call("after", "info")
+        self.assertNotIn(owned, pending)
+        self.assertIn(native, pending)
+
+    def test_sidebar_destroyed_before_first_layout(self):
+        frame = SidebarStepFrame(self.root)
+        frame.build_standard_layout()
+        self.assert_no_callbacks_after_destroy(frame)
+
+    def test_dialog_closed_before_icon_and_caption_refresh(self):
+        for kind in (tk.Toplevel, ctk.CTkToplevel):
+            with self.subTest(window=kind):
+                window = kind(self.root)
+                window.withdraw()
+                apply_app_icon_to(window)
+                synchronize_window_chrome(window, background="#ffffff", foreground="#111111")
+                self.assert_no_callbacks_after_destroy(window)
+
+
 class ActionButtonConventionTests(unittest.TestCase):
+    def test_variant_palettes_have_independent_options_and_live_colors(self):
+        for variant, fill, hover, text, border in (
+            ("primary", "primary", "primary_hover", "on_primary", "primary"),
+            ("danger", "danger", "danger_hover", "on_primary", "danger"),
+            ("success", "success_button", "success_hover", "on_success_button", "success_button"),
+            ("warning", "warning", "warning_hover", "on_primary", "warning"),
+            ("exclude", "exclude", "exclude_hover", "on_primary", "exclude"),
+            ("ghost", None, "primary_soft", "text", "border"),
+            ("secondary", "button", "button_hover", "text", "border_strong"),
+            ("unknown", "button", "button_hover", "text", "border_strong"),
+        ):
+            with self.subTest(variant=variant):
+                palette = AppButton._variant_palette(variant)
+                self.assertIsNot(palette, AppButton._variant_palette(variant))
+                if fill is None:
+                    self.assertEqual(palette["fg_color"], "transparent")
+                else:
+                    self.assertIs(palette["fg_color"], COLOR_PAIRS[fill])
+                self.assertIs(palette["hover_color"], COLOR_PAIRS[hover])
+                self.assertIs(palette["text_color"], COLOR_PAIRS[text])
+                self.assertIs(palette["border_color"], COLOR_PAIRS[border])
+
     def test_toplevel_icon_is_reapplied_after_ctk_initialization(self):
         source = inspect.getsource(apply_app_icon_to)
 
@@ -376,14 +489,19 @@ class ResponsiveWorkflowPanelTests(unittest.TestCase):
         self.assertIn("parent_dir_header,\n            text=", header_source)
         self.assertIn('pack(side="left", padx=(4, 0))', header_source)
 
-    def test_step1_view_selectors_blend_into_the_toolbar(self):
-        source = inspect.getsource(Step1Frame._build_controls)
-        self.assertEqual(source.count('style="AIDaS.ContentHeader.TRadiobutton"'), 2)
-
-    def test_step1_undo_is_primary_when_enabled(self):
-        source = inspect.getsource(Step1Frame._build_controls)
-        undo_section = source[source.index("self.undo_crop_btn = AppButton(") :]
-        self.assertIn('variant="primary"', undo_section.split("self.undo_crop_btn.pack", 1)[0])
+    def test_step1_canvas_actions_and_navigation_share_the_toolbar_style(self):
+        try:
+            root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        with mock.patch.object(Step1Frame, "refresh_sdb_list"):
+            frame = Step1Frame(root)
+        for panel in (frame.canvas_toolbar, frame.canvas_actions, frame.canvas_navigation):
+            self.assertEqual(panel.cget("style"), "AIDaS.ContentHeader.TFrame")
+        frame.undo_crop_btn.configure(state="normal")
+        self.assertEqual(frame.undo_crop_btn.cget("fg_color"), COLOR_PAIRS["primary"])
 
     def test_workflow_handoff_buttons_share_the_success_variant(self):
         step1_source = inspect.getsource(Step1Frame._build_controls)
@@ -755,8 +873,8 @@ class WorkflowNavigationTests(unittest.TestCase):
         self.assertEqual(
             WorkflowHeader.DEFAULT_STEPS,
             (
-                "Pre Analysis",
-                "1  Load & Crop",
+                "E2E pre-analysis",
+                "1  Load and Crop .SDB",
                 "2  Segment",
                 "3  Flatten",
                 "4  rrMCP/AR",
@@ -769,6 +887,7 @@ class WorkflowNavigationTests(unittest.TestCase):
         strip._step_labels = WorkflowProgressStrip.DEFAULT_STEPS
         strip._workflow_state = None
         strip._cancel_completion_animation = mock.Mock()
+        strip.pre_analysis_badge = mock.Mock()
         strip.circles = [mock.Mock() for _ in range(len(strip._step_labels))]
         strip.workflow_progress_label = mock.Mock()
 
@@ -804,6 +923,7 @@ class WorkflowNavigationTests(unittest.TestCase):
         strip._step_labels = WorkflowProgressStrip.DEFAULT_STEPS
         strip._workflow_state = None
         strip._cancel_completion_animation = mock.Mock()
+        strip.pre_analysis_badge = mock.Mock()
         strip.circles = [mock.Mock() for _ in strip._step_labels]
         strip.workflow_progress_label = mock.Mock()
 
@@ -819,29 +939,34 @@ class WorkflowNavigationTests(unittest.TestCase):
             text="Workflow complete: 5 of 5 steps"
         )
 
-    def test_header_keeps_settings_help_and_feedback_shortcuts_at_top_right(self):
-        source = inspect.getsource(WorkflowHeader.__init__)
+    def _make_header(self, on_step_selected):
+        try:
+            root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        return WorkflowHeader(root, version="test", on_step_selected=on_step_selected)
 
-        settings_index = source.index("self.settings_button = ctk.CTkButton")
-        help_index = source.index("self.help_button = ctk.CTkButton")
-        feedback_index = source.index("self.feedback_button = ctk.CTkButton")
-        navigation_index = source.index("self.navigation = WorkflowNavigation")
-        self.assertLess(settings_index, help_index)
-        self.assertLess(help_index, feedback_index)
-        self.assertLess(feedback_index, navigation_index)
-        self.assertNotIn("self.appearance_menu", source)
-        self.assertNotIn('text="Appearance"', source)
-        self.assertIn("image=self.settings_image", source)
-        self.assertIn("image=self.help_image", source)
-        self.assertIn("image=self.feedback_image", source)
-        settings_source = source[settings_index:help_index]
-        help_source = source[help_index:feedback_index]
-        self.assertEqual(settings_source.count('anchor="center"'), 1)
-        self.assertEqual(help_source.count('anchor="center"'), 1)
-        self.assertIn("size=(24, 24)", source)
-        self.assertIn('text_color=COLOR_PAIRS["primary"]', source)
-        self.assertGreaterEqual(source.count("width=36"), 2)
-        self.assertGreaterEqual(source.count("height=36"), 2)
+    def test_header_keeps_settings_help_and_feedback_shortcuts_at_top_right(self):
+        header = self._make_header(lambda _step: None)
+        self.assertFalse(hasattr(header, "appearance_menu"))
+        buttons = [header.settings_button, header.help_button, header.feedback_button]
+        actions = header.settings_button.master
+        self.assertEqual(actions.pack_slaves(), buttons)
+        self.assertEqual(actions.grid_info()["sticky"], "e")
+        for button, image, border in (
+            (header.settings_button, header.settings_image, "header_settings_border"),
+            (header.help_button, header.help_image, "primary"),
+            (header.feedback_button, header.feedback_image, "header_feedback_border"),
+        ):
+            with self.subTest(border=border):
+                self.assertIs(button.cget("image"), image)
+                self.assertEqual(image.cget("size"), (24, 24))
+                self.assertEqual(button.cget("anchor"), "center")
+                self.assertEqual((button.cget("width"), button.cget("height")), (36, 36))
+                self.assertEqual(button.cget("border_width"), SHAPES.border_width)
+                self.assertEqual(button.cget("border_color"), COLOR_PAIRS[border])
 
     def test_header_iconify_assets_are_high_resolution(self):
         filenames = (
@@ -854,19 +979,29 @@ class WorkflowNavigationTests(unittest.TestCase):
                 self.assertEqual(icon.size, (256, 256))
                 self.assertEqual(icon.mode, "RGBA")
 
-    def test_header_uses_independent_navigation_buttons(self):
-        source = inspect.getsource(WorkflowHeader.__init__)
+    def test_header_navigation_has_separate_buttons_for_each_step(self):
+        selected = mock.Mock()
+        header = self._make_header(selected)
+        navigation = header.navigation
+        self.assertIsInstance(navigation, WorkflowNavigation)
+        self.assertEqual(navigation.cget("fg_color"), "transparent")
+        self.assertEqual(navigation.cget("border_width"), 0)
+        self.assertGreater(navigation.GAP, 0)
+        self.assertEqual(navigation.get(), header.DEFAULT_STEPS[0])
+        selected.assert_not_called()
 
-        self.assertIn("WorkflowNavigation(", source)
-        self.assertNotIn("CTkSegmentedButton(", source)
-        self.assertGreater(WorkflowNavigation.GAP, 0)
-
-    def test_navigation_container_has_no_connecting_background(self):
-        source = inspect.getsource(WorkflowNavigation.__init__)
-
-        self.assertIn('fg_color="transparent"', source)
-        self.assertIn("border_width=0", source)
-        self.assertIn("minsize=self.GAP", source)
+        for index, label in enumerate(header.DEFAULT_STEPS):
+            with self.subTest(step=label):
+                column = index * 2
+                if index:
+                    self.assertEqual(navigation.grid_columnconfigure(column - 1, "minsize"), navigation.GAP)
+                button, = navigation.grid_slaves(row=0, column=column)
+                self.assertIsInstance(button, ctk.CTkButton)
+                self.assertEqual(button.cget("text"), label)
+                button.invoke()
+                self.assertEqual(navigation.get(), label)
+                selected.assert_called_once_with(index)
+                selected.reset_mock()
 
     def test_selected_and_inactive_buttons_have_distinct_semantic_styles(self):
         selected = _StyleTarget()
