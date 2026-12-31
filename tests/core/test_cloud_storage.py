@@ -29,6 +29,28 @@ class CloudStorageTests(unittest.TestCase):
                 folder.mkdir()
                 self.assertFalse(cloud_storage.is_cloud_path(folder))
 
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 paths")
+    def test_short_and_long_names_identify_the_same_sync_folder(self):
+        import ctypes
+        from ctypes import wintypes
+
+        folder = self.folder.resolve() / "Synced folder with spaces"
+        folder.mkdir()
+        get_short_path = ctypes.WinDLL("kernel32").GetShortPathNameW
+        get_short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_short_path.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = get_short_path(str(folder), buffer, len(buffer))
+        if not 0 < length < len(buffer) or Path(buffer.value) == folder:
+            self.skipTest("Short-name generation is unavailable for this folder")
+        short = Path(buffer.value)
+        (folder / "scan.sdb").touch()
+        for root, selected in ((short, folder), (folder, short)):
+            with self.subTest(root=root), patch.dict(os.environ, {"OneDrive": str(root)}):
+                self.assertTrue(cloud_storage.is_cloud_path(selected))
+                self.assertTrue(cloud_storage.is_cloud_path(selected / "scan.sdb"))
+                self.assertFalse(cloud_storage.is_cloud_path(self.local))
+
     @unittest.skipUnless(os.name == "nt", "Windows Cloud Files")
     def test_registration_and_offline_attributes_are_independent_evidence(self):
         source = self.local / "image.e2e"

@@ -44,8 +44,19 @@ def is_cloud_path(path: str | os.PathLike) -> bool:
     path = Path(os.path.abspath(path))
     for variable in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
         root = os.environ.get(variable)
-        if root and path.is_relative_to(root):
+        if not root:
+            continue
+        if path.is_relative_to(root):
             return True
+        # Windows may give the picker and OneDrive different names for the
+        # same folder, e.g. a short 8.3 profile name and its expanded spelling.
+        if os.name == "nt" and ("~" in root or "~" in str(path)):
+            try:
+                if path.resolve().is_relative_to(Path(root).resolve()):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                # Still check the offline attributes and cloud registration.
+                continue
     if os.name != "nt":
         return False
     try:
